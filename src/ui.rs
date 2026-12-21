@@ -527,8 +527,10 @@ impl MonohubApp {
         }
 
         if turn_on {
-            let no_tray = self.cfg.hide_child_trays;
-            if let Err(e) = launch_app_with_opts(&exe, true, no_tray) {
+            // Do not pass `--no-tray`: child apps dynamically follow the
+            // `Local\monohub_hide_child_trays` mutex so their tray icons return
+            // automatically if monohub exits or the setting is turned off.
+            if let Err(e) = launch_app_with_opts(&exe, true, false) {
                 self.show_toast(e);
             } else {
                 let tx = self.tx.clone();
@@ -563,8 +565,7 @@ impl MonohubApp {
         };
         let exe_path = self.states.get(app_id).and_then(|s| s.exe_path.clone());
         if let Some(exe) = exe_path {
-            let no_tray = self.cfg.hide_child_trays;
-            if let Err(e) = launch_app_with_opts(&exe, false, no_tray) {
+            if let Err(e) = launch_app_with_opts(&exe, false, false) {
                 self.show_toast(e);
             } else {
                 self.trigger_process_scan(ctx);
@@ -580,12 +581,11 @@ impl MonohubApp {
 
     fn launch_all_minimized(&mut self, ctx: &egui::Context) {
         let mut launched = 0usize;
-        let no_tray = self.cfg.hide_child_trays;
         for spec in SUITE_APPS {
             if let Some(st) = self.states.get(spec.id) {
                 if st.running.is_none() {
                     if let Some(ref exe) = st.exe_path {
-                        if launch_app_with_opts(exe, true, no_tray).is_ok() {
+                        if launch_app_with_opts(exe, true, false).is_ok() {
                             launched += 1;
                         }
                     }
@@ -1238,9 +1238,7 @@ impl MonohubApp {
                             footer_primary_btn(ui, lang.pick("Открыть", "Open"), downloading.is_none());
                         if open_resp.clicked() && downloading.is_none() {
                             if let Some(ref exe) = exe_path {
-                                if let Err(e) =
-                                    launch_app_with_opts(exe, false, self.cfg.hide_child_trays)
-                                {
+                                if let Err(e) = launch_app_with_opts(exe, false, false) {
                                     self.show_toast(e);
                                 } else {
                                     self.trigger_process_scan(ctx);
