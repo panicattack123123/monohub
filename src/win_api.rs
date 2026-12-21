@@ -263,7 +263,15 @@ pub fn set_app_autostart(
         }
 
         let res = if enable {
-            let cmd = format!("\"{}\" --minimized", exe_path.display());
+            let safe_exe = normalize_discovered_exe(exe_path, spec.exe_name);
+            if !is_valid_pe_exe(&safe_exe) {
+                RegCloseKey(hkey);
+                return Err(format!(
+                    "Refusing to register non-executable autostart path: {}",
+                    safe_exe.display()
+                ));
+            }
+            let cmd = format!("\"{}\" --minimized", safe_exe.display());
             let data = to_wide(&cmd);
             let primary_w = to_wide(spec.primary_autostart_key());
             let rc2 = RegSetValueExW(
@@ -288,8 +296,19 @@ pub fn set_app_autostart(
     }
 }
 
-/// Validates that `path` exists, is a non-empty regular file, and starts with the PE `MZ` header.
+/// Validates that `path` exists, has a `.exe` extension, is a non-empty regular file,
+/// and starts with the PE `MZ` header.
+///
+/// Enforcing `.exe` prevents Windows from opening renamed in-place update backups
+/// like `monovpn.exe.old.prev` in Notepad via ShellExecute/Run.
 pub fn is_valid_pe_exe(path: &Path) -> bool {
+    let is_exe_ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
+    if !is_exe_ext {
+        return false;
+    }
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
     };
@@ -301,6 +320,22 @@ pub fn is_valid_pe_exe(path: &Path) -> bool {
     };
     let mut magic = [0u8; 2];
     f.read_exact(&mut magic).is_ok() && magic == *b"MZ"
+}
+
+/// If `path` points to a renamed backup (e.g. `monovpn.exe.old.prev` returned by
+/// `QueryFullProcessImageNameW` after an in-place update), resolves it back to the
+/// sibling canonical `<expected_exe_name>` in the same directory when present.
+pub fn normalize_discovered_exe(path: &Path, expected_exe_name: &str) -> PathBuf {
+    if is_valid_pe_exe(path) {
+        return path.to_path_buf();
+    }
+    if let Some(parent) = path.parent() {
+        let sibling = parent.join(expected_exe_name);
+        if is_valid_pe_exe(&sibling) {
+            return sibling;
+        }
+    }
+    path.to_path_buf()
 }
 
 /// Extracts `<Command>...</Command>` path from a Windows Task Scheduler XML export.
@@ -452,11 +487,12 @@ pub fn discover_app_exe(
 
     // 3. Active Windows process
     if let Some(run) = running {
-        if let Some(ref p) = run.exe_path {
-            if is_valid_pe_exe(p) {
-                let is_ext = !is_path_local_to_hub(p, cfg);
+        if let Some(ref raw_p) = run.exe_path {
+            let p = normalize_discovered_exe(raw_p, spec.exe_name);
+            if is_valid_pe_exe(&p) {
+                let is_ext = !is_path_local_to_hub(&p, cfg);
                 return Some(DiscoveredApp {
-                    path: p.clone(),
+                    path: p,
                     is_external: is_ext,
                     from_running_process: true,
                     stale_config_cleared,
@@ -466,11 +502,12 @@ pub fn discover_app_exe(
     }
 
     // 4. Autostart (HKCU\...\Run + Task Scheduler)
-    for candidate in [reg_path, task_path].into_iter().flatten() {
-        if is_valid_pe_exe(candidate) {
-            let is_ext = !is_path_local_to_hub(candidate, cfg);
+    for raw_candidate in [reg_path, task_path].into_iter().flatten() {
+        let candidate = normalize_discovered_exe(raw_candidate, spec.exe_name);
+        if is_valid_pe_exe(&candidate) {
+            let is_ext = !is_path_local_to_hub(&candidate, cfg);
             return Some(DiscoveredApp {
-                path: candidate.clone(),
+                path: candidate,
                 is_external: is_ext,
                 from_running_process: false,
                 stale_config_cleared,
@@ -664,15 +701,19 @@ mod tests {
     }
 
     #[test]
-    fn valid_pe_check_enforces_mz_header() {
+    fn valid_pe_check_enforces_mz_header_and_exe_extension() {
         let dir = std::env::temp_dir().join("monohub_pe_test");
         let _ = std::fs::create_dir_all(&dir);
         let bad = dir.join("bad.exe");
-        let good = dir.join("good.exe");
+        let good = dir.join("monovpn.exe");
+        let renamed_backup = dir.join("monovpn.exe.old.prev");
         let _ = std::fs::write(&bad, b"NOT_PE_HEADER");
         let _ = std::fs::write(&good, b"MZ\x90\x00test");
+        let _ = std::fs::write(&renamed_backup, b"MZ\x90\x00test");
         assert!(!is_valid_pe_exe(&bad));
         assert!(is_valid_pe_exe(&good));
+        assert!(!is_valid_pe_exe(&renamed_backup));
+        assert_eq!(normalize_discovered_exe(&renamed_backup, "monovpn.exe"), good);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
