@@ -1,0 +1,678 @@
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::Read;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::ptr::{null, null_mut};
+use std::time::{Duration, Instant};
+
+use windows_sys::Win32::Foundation::{
+    CloseHandle, BOOL, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM,
+};
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+};
+use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+use windows_sys::Win32::System::Registry::{
+    RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ,
+};
+use windows_sys::Win32::System::Threading::{
+    CreateMutexW, OpenProcess, QueryFullProcessImageNameW, TerminateProcess,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetWindowThreadProcessId, PostMessageW, WM_CLOSE,
+};
+
+pub use mono_core::win::{
+    apply_dwm_style, get_foreground_hwnd, hide_hwnd, is_autostart_enabled, is_window_visible,
+    park_hwnd_offscreen, position_hwnd_on_cursor_monitor, set_autostart, set_hwnd_topmost,
+    show_hwnd_on_cursor_monitor, spawn_hidden_poll_guard, to_wide, wake_hidden_hwnd,
+    SingleInstanceGuard,
+};
+
+use crate::catalog::{HubConfig, SuiteAppSpec, SUITE_APPS};
+
+const RUN_REG_PATH: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+pub const HIDE_CHILD_TRAYS_MUTEX: &str = "Local\\monohub_hide_child_trays";
+
+/// Kernel-managed mutex held while `monohub` wants child `mono` utilities to hide
+/// their individual system tray icons. Automatically released by Windows if `monohub`
+/// exits or terminates, so child icons always come back safely.
+pub struct ChildTraySuppressor {
+    handle: HANDLE,
+}
+
+unsafe impl Send for ChildTraySuppressor {}
+unsafe impl Sync for ChildTraySuppressor {}
+
+impl ChildTraySuppressor {
+    pub fn acquire() -> Option<Self> {
+        unsafe {
+            let name = to_wide(HIDE_CHILD_TRAYS_MUTEX);
+            let h = CreateMutexW(null(), 0, name.as_ptr());
+            if h.is_null() {
+                None
+            } else {
+                Some(Self { handle: h })
+            }
+        }
+    }
+}
+
+impl Drop for ChildTraySuppressor {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.handle.is_null() {
+                let _ = CloseHandle(self.handle);
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RunningProcess {
+    pub pids: Vec<u32>,
+    pub exe_path: Option<PathBuf>,
+    pub ram_bytes: u64,
+}
+
+impl RunningProcess {
+    pub fn ram_mb(&self) -> f32 {
+        self.ram_bytes as f32 / (1024.0 * 1024.0)
+    }
+}
+
+/// Snapshots all running `mono` suite processes (by lowercase exe filename) with PIDs,
+/// full executable paths, and combined WorkingSet memory usage.
+pub fn scan_running_suite_processes() -> HashMap<String, RunningProcess> {
+    let mut map: HashMap<String, RunningProcess> = HashMap::new();
+    let targets: Vec<&str> = SUITE_APPS.iter().map(|a| a.exe_name).collect();
+
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE || snap.is_null() {
+            return map;
+        }
+
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+
+        if Process32FirstW(snap, &mut entry) != 0 {
+            loop {
+                let len = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                let exe_lower = String::from_utf16_lossy(&entry.szExeFile[..len]).to_lowercase();
+
+                if let Some(&matched_exe) = targets.iter().find(|&&t| t == exe_lower) {
+                    let pid = entry.th32ProcessID;
+                    let (full_path, ram) = query_process_details(pid);
+                    let slot = map.entry(matched_exe.to_string()).or_default();
+                    slot.pids.push(pid);
+                    if slot.exe_path.is_none() {
+                        slot.exe_path = full_path;
+                    }
+                    slot.ram_bytes = slot.ram_bytes.saturating_add(ram);
+                }
+
+                if Process32NextW(snap, &mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+
+        CloseHandle(snap);
+    }
+
+    map
+}
+
+fn query_process_details(pid: u32) -> (Option<PathBuf>, u64) {
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return (None, 0);
+        }
+
+        let mut buf = vec![0u16; 1024];
+        let mut size = buf.len() as u32;
+        let path = if QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut size) != 0
+            && size > 0
+        {
+            Some(PathBuf::from(String::from_utf16_lossy(&buf[..size as usize])))
+        } else {
+            None
+        };
+
+        let mut pmc: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
+        pmc.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+        let ram = if K32GetProcessMemoryInfo(handle, &mut pmc, pmc.cb) != 0 {
+            pmc.WorkingSetSize as u64
+        } else {
+            0
+        };
+
+        CloseHandle(handle);
+        (path, ram)
+    }
+}
+
+/// Parses an executable path from a `HKCU\...\Run` command line string
+/// (e.g. `"C:\path\to\monobar.exe" --minimized` or `C:\mono\monobar.exe --minimized`).
+pub fn parse_exe_from_run_value(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path_str = if let Some(rest) = trimmed.strip_prefix('"') {
+        rest.split('"').next()?
+    } else {
+        // Unquoted: take up to `.exe` (case-insensitive) or first whitespace
+        let lower = trimmed.to_lowercase();
+        if let Some(pos) = lower.find(".exe") {
+            &trimmed[..pos + 4]
+        } else {
+            trimmed.split_whitespace().next()?
+        }
+    };
+    let clean = path_str.trim();
+    if clean.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(clean))
+    }
+}
+
+/// Reads the string value of `HKCU\...\Run\<name>` if present.
+pub fn read_run_registry_value(value_name: &str) -> Option<String> {
+    unsafe {
+        let subkey = to_wide(RUN_REG_PATH);
+        let mut hkey = null_mut();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey) != 0 {
+            return None;
+        }
+
+        let val_name = to_wide(value_name);
+        let mut data_len: u32 = 0;
+        let rc = RegQueryValueExW(
+            hkey,
+            val_name.as_ptr(),
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            &mut data_len,
+        );
+        if rc != 0 || data_len < 2 {
+            RegCloseKey(hkey);
+            return None;
+        }
+
+        let mut wide = vec![0u16; (data_len as usize + 1) / 2];
+        let rc2 = RegQueryValueExW(
+            hkey,
+            val_name.as_ptr(),
+            null_mut(),
+            null_mut(),
+            wide.as_mut_ptr() as *mut u8,
+            &mut data_len,
+        );
+        RegCloseKey(hkey);
+        if rc2 != 0 {
+            return None;
+        }
+
+        let end = wide.iter().position(|&c| c == 0).unwrap_or(wide.len());
+        Some(String::from_utf16_lossy(&wide[..end]))
+    }
+}
+
+/// Checks if any of `spec.autostart_keys` is registered in `HKCU\...\Run`.
+/// Returns `(is_enabled, parsed_exe_path)`.
+pub fn inspect_app_autostart(spec: &SuiteAppSpec) -> (bool, Option<PathBuf>) {
+    for &key in spec.autostart_keys {
+        if let Some(val) = read_run_registry_value(key) {
+            return (true, parse_exe_from_run_value(&val));
+        }
+    }
+    (false, None)
+}
+
+/// Sets or removes `HKCU\...\Run` entry for a suite utility, cleaning any legacy alias keys.
+pub fn set_app_autostart(
+    spec: &SuiteAppSpec,
+    exe_path: &Path,
+    enable: bool,
+) -> Result<(), String> {
+    unsafe {
+        let subkey = to_wide(RUN_REG_PATH);
+        let mut hkey = null_mut();
+        let rc = RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_WRITE, &mut hkey);
+        if rc != 0 {
+            return Err(format!("RegOpenKeyExW failed: {}", rc));
+        }
+
+        // Clean all aliases first to avoid duplicate startup entries
+        for &alias in spec.autostart_keys {
+            let alias_w = to_wide(alias);
+            let _ = RegDeleteValueW(hkey, alias_w.as_ptr());
+        }
+
+        let res = if enable {
+            let cmd = format!("\"{}\" --minimized", exe_path.display());
+            let data = to_wide(&cmd);
+            let primary_w = to_wide(spec.primary_autostart_key());
+            let rc2 = RegSetValueExW(
+                hkey,
+                primary_w.as_ptr(),
+                0,
+                REG_SZ,
+                data.as_ptr() as *const u8,
+                (data.len() * 2) as u32,
+            );
+            if rc2 != 0 {
+                Err(format!("RegSetValueExW failed: {}", rc2))
+            } else {
+                Ok(())
+            }
+        } else {
+            Ok(())
+        };
+
+        RegCloseKey(hkey);
+        res
+    }
+}
+
+/// Validates that `path` exists, is a non-empty regular file, and starts with the PE `MZ` header.
+pub fn is_valid_pe_exe(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() < 2 {
+        return false;
+    }
+    let Ok(mut f) = File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 2];
+    f.read_exact(&mut magic).is_ok() && magic == *b"MZ"
+}
+
+/// Extracts `<Command>...</Command>` path from a Windows Task Scheduler XML export.
+pub fn extract_command_from_task_xml(raw_bytes: &[u8]) -> Option<PathBuf> {
+    let text = if raw_bytes.len() >= 2 && raw_bytes[0] == 0xFF && raw_bytes[1] == 0xFE {
+        let u16s: Vec<u16> = raw_bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16_lossy(&u16s)
+    } else if raw_bytes.len() >= 4 && raw_bytes[1] == 0 && raw_bytes[3] == 0 {
+        let u16s: Vec<u16> = raw_bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16_lossy(&u16s)
+    } else {
+        String::from_utf8_lossy(raw_bytes).into_owned()
+    };
+
+    let start = text.find("<Command>")? + "<Command>".len();
+    let end = text[start..].find("</Command>")?;
+    let cmd = text[start..start + end]
+        .trim()
+        .replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">");
+    parse_exe_from_run_value(&cmd)
+}
+
+/// Queries Windows Task Scheduler for any configured task name of `spec`, returning
+/// the executable path if the task exists.
+pub fn query_task_scheduler_exe(task_names: &[&str]) -> Option<PathBuf> {
+    for &tn in task_names {
+        let out = std::process::Command::new("schtasks.exe")
+            .args(["/Query", "/TN", tn, "/XML"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .ok()?;
+        if out.status.success() {
+            if let Some(p) = extract_command_from_task_xml(&out.stdout) {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+/// Scans Windows Task Scheduler once for all suite apps (designed to run on a background thread).
+pub fn scan_task_scheduler_paths() -> HashMap<&'static str, PathBuf> {
+    let mut map = HashMap::new();
+    for spec in SUITE_APPS {
+        if let Some(p) = query_task_scheduler_exe(spec.task_names) {
+            map.insert(spec.id, p);
+        }
+    }
+    map
+}
+
+/// Checks if `exe_path` resides inside `monohub`'s own managed folder or directly next to `monohub.exe`.
+pub fn is_path_local_to_hub(exe_path: &Path, cfg: &HubConfig) -> bool {
+    let norm = |p: &Path| {
+        std::fs::canonicalize(p)
+            .unwrap_or_else(|_| p.to_path_buf())
+            .to_string_lossy()
+            .to_lowercase()
+    };
+    if let Some(parent) = exe_path.parent() {
+        let parent_n = norm(parent);
+        if parent_n == norm(&cfg.install_dir_path()) {
+            return true;
+        }
+        if let Ok(cur) = std::env::current_exe() {
+            if let Some(hub_dir) = cur.parent() {
+                if parent_n == norm(hub_dir) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+#[derive(Debug, Clone)]
+pub struct DiscoveredApp {
+    pub path: PathBuf,
+    pub is_external: bool,
+    pub from_running_process: bool,
+    pub stale_config_cleared: bool,
+}
+
+/// Resolves the best valid PE `.exe` path for an app in strict priority order:
+/// 1. Local `monohub` folder (`<install_dir>\<exe>` or sibling next to `monohub.exe`)
+/// 2. Saved path in `config.json` (verified PE; flags stale path if deleted/invalid)
+/// 3. Active Windows process (`QueryFullProcessImageNameW`)
+/// 4. Windows Autostart (`HKCU\...\Run` and Task Scheduler)
+/// 5. Standard paths (`%LOCALAPPDATA%\mono`, `%APPDATA%\mono`, `PATH`, and depth-1 sibling folders)
+pub fn discover_app_exe(
+    spec: &SuiteAppSpec,
+    cfg: &HubConfig,
+    running: Option<&RunningProcess>,
+    reg_path: Option<&PathBuf>,
+    task_path: Option<&PathBuf>,
+) -> Option<DiscoveredApp> {
+    let mut stale_config_cleared = false;
+
+    // 1. Local monohub folder (managed install dir or right next to monohub.exe)
+    let managed = cfg.managed_exe_path(spec);
+    if is_valid_pe_exe(&managed) {
+        return Some(DiscoveredApp {
+            path: managed,
+            is_external: false,
+            from_running_process: false,
+            stale_config_cleared,
+        });
+    }
+    if let Ok(cur) = std::env::current_exe() {
+        if let Some(hub_dir) = cur.parent() {
+            let sibling = hub_dir.join(spec.exe_name);
+            if is_valid_pe_exe(&sibling) {
+                return Some(DiscoveredApp {
+                    path: sibling,
+                    is_external: false,
+                    from_running_process: false,
+                    stale_config_cleared,
+                });
+            }
+        }
+    }
+
+    // 2. Saved path in config
+    if let Some(rec) = cfg.apps.get(spec.id) {
+        if let Some(ref custom) = rec.custom_path {
+            let p = PathBuf::from(custom);
+            if is_valid_pe_exe(&p) {
+                let is_ext = !is_path_local_to_hub(&p, cfg);
+                return Some(DiscoveredApp {
+                    path: p,
+                    is_external: is_ext,
+                    from_running_process: false,
+                    stale_config_cleared,
+                });
+            } else {
+                stale_config_cleared = true;
+            }
+        }
+    }
+
+    // 3. Active Windows process
+    if let Some(run) = running {
+        if let Some(ref p) = run.exe_path {
+            if is_valid_pe_exe(p) {
+                let is_ext = !is_path_local_to_hub(p, cfg);
+                return Some(DiscoveredApp {
+                    path: p.clone(),
+                    is_external: is_ext,
+                    from_running_process: true,
+                    stale_config_cleared,
+                });
+            }
+        }
+    }
+
+    // 4. Autostart (HKCU\...\Run + Task Scheduler)
+    for candidate in [reg_path, task_path].into_iter().flatten() {
+        if is_valid_pe_exe(candidate) {
+            let is_ext = !is_path_local_to_hub(candidate, cfg);
+            return Some(DiscoveredApp {
+                path: candidate.clone(),
+                is_external: is_ext,
+                from_running_process: false,
+                stale_config_cleared,
+            });
+        }
+    }
+
+    // 5. Standard paths (no full-disk scan)
+    let mut std_dirs: Vec<PathBuf> = Vec::new();
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        let base = PathBuf::from(local).join("mono");
+        std_dirs.push(base.clone());
+        std_dirs.push(base.join("bin"));
+    }
+    if let Ok(roaming) = std::env::var("APPDATA") {
+        let base = PathBuf::from(roaming).join("mono");
+        std_dirs.push(base.clone());
+        std_dirs.push(base.join("bin"));
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            std_dirs.push(dir);
+        }
+    }
+
+    for dir in std_dirs {
+        let cand = dir.join(spec.exe_name);
+        if is_valid_pe_exe(&cand) {
+            let is_ext = !is_path_local_to_hub(&cand, cfg);
+            return Some(DiscoveredApp {
+                path: cand,
+                is_external: is_ext,
+                from_running_process: false,
+                stale_config_cleared,
+            });
+        }
+    }
+
+    // Depth-1 subfolders next to monohub.exe (and depth-1 sibling folders of monohub's directory)
+    if let Ok(cur) = std::env::current_exe() {
+        if let Some(hub_dir) = cur.parent() {
+            let scan_roots = [Some(hub_dir), hub_dir.parent()];
+            for root in scan_roots.into_iter().flatten() {
+                if let Ok(entries) = std::fs::read_dir(root) {
+                    for entry in entries.flatten() {
+                        let p = entry.path();
+                        if p.is_dir() {
+                            let cand = p.join(spec.exe_name);
+                            if is_valid_pe_exe(&cand) {
+                                let is_ext = !is_path_local_to_hub(&cand, cfg);
+                                return Some(DiscoveredApp {
+                                    path: cand,
+                                    is_external: is_ext,
+                                    from_running_process: false,
+                                    stale_config_cleared,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// Launches an app (or reveals/focuses it via its `SingleInstanceGuard` if already running).
+pub fn launch_app(exe_path: &Path, minimized: bool) -> Result<(), String> {
+    launch_app_with_opts(exe_path, minimized, false)
+}
+
+pub fn launch_app_with_opts(exe_path: &Path, minimized: bool, no_tray: bool) -> Result<(), String> {
+    let mut cmd = std::process::Command::new(exe_path);
+    if minimized {
+        cmd.arg("--minimized");
+    }
+    if no_tray {
+        cmd.arg("--no-tray");
+    }
+    if let Some(dir) = exe_path.parent() {
+        cmd.current_dir(dir);
+    }
+    cmd.creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Failed to launch {}: {}", exe_path.display(), e))
+}
+
+unsafe extern "system" fn enum_close_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let target_pids = &*(lparam as *const Vec<u32>);
+    let mut pid: u32 = 0;
+    GetWindowThreadProcessId(hwnd, &mut pid);
+    if pid != 0 && target_pids.contains(&pid) {
+        let _ = PostMessageW(hwnd, WM_CLOSE, 0, 0);
+    }
+    1
+}
+
+/// Gracefully stops all running instances of `exe_name` (`WM_CLOSE`, wait up to 1.2s,
+/// then `TerminateProcess` fallback). Returns `true` if at least one instance was running.
+pub fn stop_app_by_exe_name(exe_name: &str) -> bool {
+    let proc_map = scan_running_suite_processes();
+    let Some(info) = proc_map.get(exe_name) else {
+        return false;
+    };
+    if info.pids.is_empty() {
+        return false;
+    }
+
+    let pids = info.pids.clone();
+    unsafe {
+        let _ = EnumWindows(Some(enum_close_proc), &pids as *const Vec<u32> as LPARAM);
+    }
+
+    let deadline = Instant::now() + Duration::from_millis(1200);
+    while Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(80));
+        let now = scan_running_suite_processes();
+        if !now.contains_key(exe_name) {
+            return true;
+        }
+    }
+
+    // Fallback terminate remaining PIDs
+    let remaining = scan_running_suite_processes();
+    if let Some(rem) = remaining.get(exe_name) {
+        for &pid in &rem.pids {
+            unsafe {
+                let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
+                if !h.is_null() {
+                    let _ = TerminateProcess(h, 0);
+                    CloseHandle(h);
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(180));
+    }
+
+    true
+}
+
+pub fn open_folder_in_explorer(dir: &Path) {
+    let _ = std::fs::create_dir_all(dir);
+    let _ = std::process::Command::new("explorer.exe")
+        .arg(dir)
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_quoted_run_command() {
+        let p = parse_exe_from_run_value(r#""C:\Users\kys\AppData\Local\mono\bin\monobar.exe" --minimized"#);
+        assert_eq!(
+            p,
+            Some(PathBuf::from(r"C:\Users\kys\AppData\Local\mono\bin\monobar.exe"))
+        );
+    }
+
+    #[test]
+    fn parse_unquoted_run_command_with_spaces_before_exe() {
+        let p = parse_exe_from_run_value(r"C:\My Apps\mono\monocap.exe --minimized");
+        assert_eq!(p, Some(PathBuf::from(r"C:\My Apps\mono\monocap.exe")));
+    }
+
+    #[test]
+    fn parse_empty_run_command_returns_none() {
+        assert_eq!(parse_exe_from_run_value("   "), None);
+    }
+
+    #[test]
+    fn extracts_command_from_utf8_and_utf16_task_xml() {
+        let xml = r#"<Task><Actions><Exec><Command>C:\mono\monovpn.exe</Command></Exec></Actions></Task>"#;
+        assert_eq!(
+            extract_command_from_task_xml(xml.as_bytes()),
+            Some(PathBuf::from(r"C:\mono\monovpn.exe"))
+        );
+
+        let mut utf16 = vec![0xFFu8, 0xFEu8];
+        for u in xml.encode_utf16() {
+            utf16.extend_from_slice(&u.to_le_bytes());
+        }
+        assert_eq!(
+            extract_command_from_task_xml(&utf16),
+            Some(PathBuf::from(r"C:\mono\monovpn.exe"))
+        );
+    }
+
+    #[test]
+    fn valid_pe_check_enforces_mz_header() {
+        let dir = std::env::temp_dir().join("monohub_pe_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let bad = dir.join("bad.exe");
+        let good = dir.join("good.exe");
+        let _ = std::fs::write(&bad, b"NOT_PE_HEADER");
+        let _ = std::fs::write(&good, b"MZ\x90\x00test");
+        assert!(!is_valid_pe_exe(&bad));
+        assert!(is_valid_pe_exe(&good));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
