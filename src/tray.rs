@@ -60,7 +60,7 @@ impl AppTray {
         let _ = menu.append(&item_open);
         let _ = menu.append(&PredefinedMenuItem::separator());
 
-        // Direct quick-launch items for all 6 suite utilities from the single mono tray icon
+        // Direct quick-launch items for all suite utilities from the single mono tray icon
         let mut app_item_ids: Vec<(tray_icon::menu::MenuId, &'static str)> = Vec::new();
         for spec in SUITE_APPS {
             let label = format!("{}  ({})", spec.name, spec.hotkey_badge);

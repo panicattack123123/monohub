@@ -496,4 +496,22 @@ mod tests {
         assert!(validate_pe_header(b"MZ\x90\x00", 1024).is_err());
         assert!(validate_pe_header(b"MZ\x90\x00", 6_500_000).is_ok());
     }
+
+    #[test]
+    fn catalog_includes_monopress_and_parses_release() {
+        let spec = SUITE_APPS.iter().find(|a| a.id == "monopress").unwrap();
+        let json = r#"{
+            "tag_name": "v0.1.0",
+            "html_url": "https://github.com/panicattack123123/monopress/releases/tag/v0.1.0",
+            "assets": [
+                {"name": "monopress.exe", "size": 6813696, "browser_download_url": "https://example.com/monopress.exe"}
+            ]
+        }"#;
+        let rel = parse_release_json(json, spec).unwrap();
+        assert_eq!(rel.tag_name, "v0.1.0");
+        assert_eq!(
+            rel.exe_download_url.as_deref(),
+            Some("https://example.com/monopress.exe")
+        );
+    }
 }

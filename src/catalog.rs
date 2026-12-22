@@ -117,6 +117,17 @@ pub const SUITE_APPS: &[SuiteAppSpec] = &[
         desc_ru: "Откаты в RAM без износа SSD и скриншоты",
         desc_en: "Zero-SSD-wear RAM instant replay & screenshots",
     },
+    SuiteAppSpec {
+        id: "monopress",
+        name: "monopress",
+        repo: "monopress",
+        exe_name: "monopress.exe",
+        autostart_keys: &["Monopress", "monopress"],
+        task_names: &["MonopressAutostart"],
+        hotkey_badge: "Tray",
+        desc_ru: "Сжатие видео под лимиты Discord/Telegram (NVENC/CPU)",
+        desc_en: "GPU/CPU video compressor for Discord & Telegram limits",
+    },
 ];
 
 pub const SUITE_HOTKEYS: &[HotkeyEntry] = &[

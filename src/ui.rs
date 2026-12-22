@@ -947,7 +947,7 @@ impl MonohubApp {
 
         ui.add_space(12.0);
 
-        // Strictly top-aligned 2x3 grid with uniform card heights
+        // Strictly top-aligned 2-column grid with uniform card heights
         let cols = if ui.available_width() >= 640.0 { 2 } else { 1 };
         for row in SUITE_APPS.chunks(cols) {
             if cols == 2 {

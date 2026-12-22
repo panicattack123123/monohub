@@ -6,7 +6,7 @@ Unified minimalist Monochrome Glass launcher, updater, and suite manager for the
 
 ## Features
 
-- **1-Click Install & Update**: Fetches the latest releases for all 6 `mono` utilities (`monobar`, `monomix`, `monotrack`, `monoled`, `monovpn`, `monocap`) directly from GitHub Releases over native Win32 `WinINet` with live download progress bars, PE binary validation, and safe stop-swap-restart updates.
+- **1-Click Install & Update**: Fetches the latest releases for all 7 `mono` utilities (`monobar`, `monomix`, `monotrack`, `monoled`, `monovpn`, `monocap`, `monopress`) directly from GitHub Releases over native Win32 `WinINet` with live download progress bars, PE binary validation, and safe stop-swap-restart updates.
 - **Live Suite Status & RAM Monitor**: Real-time Win32 process scanner showing running status, live memory usage (`MB`), and auto-discovered binaries (managed folder, active processes, `HKCU\...\Run` entries, or sibling directory).
 - **Batch Controls**: `Install All`, `Update All`, `Launch All (tray)`, and `Stop All` right from one clean monochrome window or the system tray.
 - **Unified Autostart & Hotkey Cheat-Sheet**: Toggle Windows startup (`HKCU\...\Run`) per utility and view all global `mono` hotkeys in one place.
