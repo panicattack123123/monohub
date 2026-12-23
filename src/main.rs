@@ -14,6 +14,8 @@ use ui::MonohubApp;
 use win_api::SingleInstanceGuard;
 
 fn main() -> eframe::Result<()> {
+    mono_core::updater::cleanup_old_update_files();
+
     let guard = match SingleInstanceGuard::acquire(
         "Local\\monohub_single_instance_mutex",
         "Local\\monohub_show_event",

@@ -27,6 +27,7 @@ pub struct ReleaseInfo {
     pub published_at: Option<String>,
     pub exe_download_url: Option<String>,
     pub exe_size: u64,
+    pub exe_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -107,6 +108,7 @@ pub fn parse_release_json(body: &str, spec: &SuiteAppSpec) -> Result<ReleaseInfo
 
     let mut exe_download_url = None;
     let mut exe_size = 0u64;
+    let mut exe_sha256 = None;
 
     if let Some(assets) = val.get("assets").and_then(|v| v.as_array()) {
         // Prefer exact exe_name match, fallback to first `.exe` asset
@@ -130,6 +132,10 @@ pub fn parse_release_json(body: &str, spec: &SuiteAppSpec) -> Result<ReleaseInfo
                 .and_then(|u| u.as_str())
                 .map(|s| s.to_string());
             exe_size = asset.get("size").and_then(|s| s.as_u64()).unwrap_or(0);
+            exe_sha256 = asset
+                .get("digest")
+                .and_then(|d| d.as_str())
+                .and_then(mono_core::updater::normalize_sha256_hex);
         }
     }
 
@@ -139,6 +145,7 @@ pub fn parse_release_json(body: &str, spec: &SuiteAppSpec) -> Result<ReleaseInfo
         published_at,
         exe_download_url,
         exe_size,
+        exe_sha256,
     })
 }
 
@@ -209,6 +216,18 @@ pub fn install_or_update_app(
     if let Err(err) = validate_pe_header(&head, meta.len()) {
         let _ = fs::remove_file(&part_exe);
         return Err(err);
+    }
+
+    // Verify SHA-256 digest when provided by GitHub Releases
+    if let Some(ref expected_sha) = release.exe_sha256 {
+        let actual_sha = mono_core::updater::compute_file_sha256(&part_exe).map_err(|e| {
+            let _ = fs::remove_file(&part_exe);
+            format!("SHA-256 check failed: {}", e)
+        })?;
+        if !actual_sha.eq_ignore_ascii_case(expected_sha) {
+            let _ = fs::remove_file(&part_exe);
+            return Err("SHA-256 checksum mismatch — download corrupted".into());
+        }
     }
 
     // Stop running instance if active

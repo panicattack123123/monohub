@@ -10,11 +10,14 @@ use eframe::egui::{
     Rounding, Sense, Stroke, Vec2, ViewportCommand,
 };
 use mono_core::theme::{
-    clear_color, configure_fonts_and_style, handle_frameless_resize, BAR_EMPTY, BG_CANVAS, BG_CARD,
-    BG_HOVER, BG_SURFACE, BORDER_STRONG, BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    clear_color, configure_fonts_and_style, handle_frameless_resize, BAR_EMPTY, BG_CANVAS,
+    BG_HOVER, BG_SURFACE, BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
 };
-use mono_core::updater::{open_url, UpdaterHandle};
-use mono_core::widgets::{mini_tag, mono_card, toast_overlay, update_badge_button};
+use mono_core::updater::{open_url, UpdaterConfig, UpdaterHandle};
+use mono_core::widgets::{
+    mini_tag, mono_card, toast_overlay, update_badge_interactive, update_modal_overlay,
+    update_settings_row,
+};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use crate::catalog::{
@@ -198,9 +201,8 @@ impl MonohubApp {
         );
 
         let check_self_updates = cfg.check_updates;
-        let updater = UpdaterHandle::spawn(
-            "panicattack123123/monohub",
-            env!("CARGO_PKG_VERSION"),
+        let updater = UpdaterHandle::spawn_with_config(
+            UpdaterConfig::for_github("panicattack123123/monohub", env!("CARGO_PKG_VERSION")),
             move || check_self_updates,
             {
                 let s = stop_flag.clone();
@@ -737,7 +739,6 @@ impl MonohubApp {
             .filter(|s| self.is_update_available(s))
             .map(|s| s.id)
             .collect();
-        let self_upd = self.updater.snapshot();
 
         egui::TopBottomPanel::top("monohub_top_bar")
             .frame(
@@ -855,6 +856,8 @@ impl MonohubApp {
                             self.trigger_process_scan(ctx);
                         }
 
+                        update_badge_interactive(ui, &self.updater, lang == Lang::Ru, 24.0);
+
                         if !updates_available.is_empty() {
                             let label = match lang {
                                 Lang::Ru => format!("↑ Обновить ({})", updates_available.len()),
@@ -865,14 +868,6 @@ impl MonohubApp {
                                     self.enqueue_install_or_update(id, ctx);
                                 }
                             }
-                        } else if let Some(ref info) = self_upd.info {
-                            update_badge_button(
-                                ui,
-                                info,
-                                "",
-                                lang.pick("Новая версия monohub", "New monohub release"),
-                                24.0,
-                            );
                         }
                     });
                 });
@@ -1551,7 +1546,13 @@ impl MonohubApp {
         ui.add_space(10.0);
 
         mono_card(ui, |ui| {
-            let upd = self.updater.snapshot();
+            update_settings_row(ui, &self.updater, lang == Lang::Ru);
+            ui.add_space(10.0);
+            let (sep, _) =
+                ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+            ui.painter()
+                .rect_filled(sep, 0.0, Color32::from_rgb(0x1C, 0x1C, 0x22));
+            ui.add_space(10.0);
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
                     ui.label(
@@ -1575,13 +1576,13 @@ impl MonohubApp {
                     if small_btn(ui, "mono suite →", false).clicked() {
                         open_url(SUITE_LANDING_URL);
                     }
-                    let chk_lbl = if upd.checking {
-                        lang.pick("Проверка...", "Checking...")
-                    } else {
-                        lang.pick("Проверить обновления", "Check updates")
-                    };
-                    if small_btn(ui, chk_lbl, false).clicked() {
-                        self.updater.check_now();
+                    if small_btn(
+                        ui,
+                        lang.pick("Обновить список утилит", "Refresh suite releases"),
+                        false,
+                    )
+                    .clicked()
+                    {
                         self.refresh_all_releases(ctx);
                     }
                 });
@@ -1634,8 +1635,12 @@ impl eframe::App for MonohubApp {
         handle_frameless_resize(ctx);
 
         if !ctx.wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            self.hide_to_tray();
-            return;
+            if self.updater.snapshot().modal_open {
+                self.updater.close_modal();
+            } else {
+                self.hide_to_tray();
+                return;
+            }
         }
 
         self.render_top_bar(ctx);
@@ -1662,6 +1667,26 @@ impl eframe::App for MonohubApp {
             } else {
                 self.toast = None;
             }
+        }
+
+        let mut should_exit_for_update = false;
+        update_modal_overlay(
+            ctx,
+            &self.updater,
+            "monohub",
+            self.cfg.lang == Lang::Ru,
+            || {
+                should_exit_for_update = true;
+            },
+        );
+        if should_exit_for_update {
+            self.cfg.save();
+            self.tray_suppressor = None;
+            self.stop_flag.store(true, Ordering::SeqCst);
+            self.instance_guard = None;
+            self.force_quit = true;
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+            return;
         }
 
         let cadence = if self.has_active_download() {
