@@ -4,8 +4,11 @@ use std::io::Read;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
-use std::time::{Duration, Instant};
 
+use mono_core::replace::{
+    enqueue_pending_delete, is_same_path, normalize_windows_path, rewrite_command_exe_path,
+    safe_delete_exe_with_retries, split_command_exe_and_args, DeleteOutcome,
+};
 use windows_sys::Win32::Foundation::{
     CloseHandle, BOOL, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM,
 };
@@ -18,18 +21,17 @@ use windows_sys::Win32::System::Registry::{
     HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateMutexW, OpenProcess, QueryFullProcessImageNameW, TerminateProcess,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+    CreateMutexW, OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetWindowThreadProcessId, PostMessageW, WM_CLOSE,
 };
 
 pub use mono_core::win::{
-    apply_dwm_style, get_foreground_hwnd, hide_hwnd, is_autostart_enabled, is_window_visible,
-    park_hwnd_offscreen, position_hwnd_on_cursor_monitor, set_autostart, set_hwnd_topmost,
-    show_hwnd_on_cursor_monitor, spawn_hidden_poll_guard, to_wide, wake_hidden_hwnd,
-    SingleInstanceGuard,
+    apply_dwm_style_for_theme, get_system_dpi, hide_hwnd, is_autostart_enabled,
+    park_hwnd_offscreen, position_popover_bottom_right, prepare_foreground_focus,
+    request_graceful_shutdown_pid, set_autostart, set_hwnd_topmost, set_toolwindow_style, to_wide,
+    wait_for_pid_exit, wake_hidden_hwnd, ShutdownResult, SingleInstanceGuard,
 };
 
 use crate::catalog::{HubConfig, SuiteAppSpec, SUITE_APPS};
@@ -75,6 +77,7 @@ impl Drop for ChildTraySuppressor {
 #[derive(Debug, Clone, Default)]
 pub struct RunningProcess {
     pub pids: Vec<u32>,
+    pub instances: Vec<(u32, Option<PathBuf>)>,
     pub exe_path: Option<PathBuf>,
     pub ram_bytes: u64,
 }
@@ -114,6 +117,7 @@ pub fn scan_running_suite_processes() -> HashMap<String, RunningProcess> {
                     let (full_path, ram) = query_process_details(pid);
                     let slot = map.entry(matched_exe.to_string()).or_default();
                     slot.pids.push(pid);
+                    slot.instances.push((pid, full_path.clone()));
                     if slot.exe_path.is_none() {
                         slot.exe_path = full_path;
                     }
@@ -172,9 +176,12 @@ pub fn parse_exe_from_run_value(raw: &str) -> Option<PathBuf> {
     let path_str = if let Some(rest) = trimmed.strip_prefix('"') {
         rest.split('"').next()?
     } else {
-        // Unquoted: take up to `.exe` (case-insensitive) or first whitespace
-        let lower = trimmed.to_lowercase();
-        if let Some(pos) = lower.find(".exe") {
+        // Case-insensitive ASCII byte scan avoids UTF-8 byte-offset panic from `to_lowercase()`
+        if let Some(pos) = trimmed
+            .as_bytes()
+            .windows(4)
+            .position(|w| w.eq_ignore_ascii_case(b".exe"))
+        {
             &trimmed[..pos + 4]
         } else {
             trimmed.split_whitespace().next()?
@@ -212,7 +219,7 @@ pub fn read_run_registry_value(value_name: &str) -> Option<String> {
             return None;
         }
 
-        let mut wide = vec![0u16; (data_len as usize + 1) / 2];
+        let mut wide = vec![0u16; (data_len as usize).div_ceil(2)];
         let rc2 = RegQueryValueExW(
             hkey,
             val_name.as_ptr(),
@@ -240,6 +247,128 @@ pub fn inspect_app_autostart(spec: &SuiteAppSpec) -> (bool, Option<PathBuf>) {
         }
     }
     (false, None)
+}
+
+fn write_run_registry_command(
+    keys_to_clean: &[&str],
+    primary_key: &str,
+    command: &str,
+) -> Result<(), String> {
+    unsafe {
+        let subkey = to_wide(RUN_REG_PATH);
+        let mut hkey = null_mut();
+        let rc = RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_WRITE, &mut hkey);
+        if rc != 0 {
+            return Err(format!("RegOpenKeyExW failed: {}", rc));
+        }
+
+        for &alias in keys_to_clean {
+            let alias_w = to_wide(alias);
+            let _ = RegDeleteValueW(hkey, alias_w.as_ptr());
+        }
+
+        let data = to_wide(command);
+        let primary_w = to_wide(primary_key);
+        let rc2 = RegSetValueExW(
+            hkey,
+            primary_w.as_ptr(),
+            0,
+            REG_SZ,
+            data.as_ptr() as *const u8,
+            (data.len() * 2) as u32,
+        );
+        RegCloseKey(hkey);
+        if rc2 != 0 {
+            Err(format!("RegSetValueExW failed: {}", rc2))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// If autostart is already enabled for `spec` (or any alias points to `old_path`),
+/// updates `HKCU\...\Run` to point to `new_path` while preserving all existing launch arguments.
+pub fn update_app_autostart_if_needed(
+    spec: &SuiteAppSpec,
+    old_path: Option<&Path>,
+    new_path: &Path,
+) -> Result<bool, String> {
+    let mut existing_raw: Option<String> = None;
+    for &key in spec.autostart_keys {
+        if let Some(val) = read_run_registry_value(key) {
+            existing_raw = Some(val);
+            break;
+        }
+    }
+
+    let Some(raw) = existing_raw else {
+        return Ok(false);
+    };
+
+    let safe_new = normalize_discovered_exe(new_path, spec.exe_name);
+    if !is_valid_pe_exe(&safe_new) {
+        return Err(format!(
+            "Refusing to register non-executable autostart path: {}",
+            safe_new.display()
+        ));
+    }
+
+    // Rewrite preserving existing arguments (e.g. --minimized / --tray).
+    // If existing value matches `old_path` or is the active autostart entry for this app, update it.
+    let rewritten = match rewrite_command_exe_path(&raw, None, &safe_new) {
+        Some(cmd) => cmd,
+        None => format!("\"{}\" --minimized", safe_new.display()),
+    };
+
+    // Skip write only if already identical and under the primary key
+    let already_exact = read_run_registry_value(spec.primary_autostart_key())
+        .as_deref()
+        .is_some_and(|v| v == rewritten)
+        && old_path
+            .and_then(|old| {
+                split_command_exe_and_args(&raw).map(|(p, _)| !is_same_path(&p, old))
+            })
+            .unwrap_or(true);
+    if already_exact {
+        return Ok(false);
+    }
+
+    write_run_registry_command(spec.autostart_keys, spec.primary_autostart_key(), &rewritten)?;
+    Ok(true)
+}
+
+/// On `monohub` startup, checks if `HKCU\...\Run\Monohub` still points to a different older
+/// `monohub.exe` copy. If so, updates autostart (preserving arguments) to the current binary
+/// and removes or queues the old `monohub.exe` safely (never touching dev builds).
+pub fn reconcile_self_autostart_and_old_hub() -> Option<PathBuf> {
+    let cur = std::env::current_exe().ok()?;
+    if !is_valid_pe_exe(&cur) {
+        return None;
+    }
+    let raw = read_run_registry_value("Monohub")?;
+    let (old_exe, _) = split_command_exe_and_args(&raw)?;
+    if is_same_path(&old_exe, &cur) {
+        return None;
+    }
+
+    // Only auto-migrate when running from a non-dev binary so cargo run during development
+    // doesn't clobber the user's installed autostart path.
+    if mono_core::replace::is_dev_build_path(&cur) {
+        return None;
+    }
+
+    if let Some(rewritten) = rewrite_command_exe_path(&raw, Some(&old_exe), &cur) {
+        let _ = write_run_registry_command(&["Monohub", "monohub"], "Monohub", &rewritten);
+    }
+
+    match safe_delete_exe_with_retries(&old_exe, Some(&cur), "monohub.exe") {
+        DeleteOutcome::Deleted => Some(old_exe),
+        DeleteOutcome::Locked { path, .. } => {
+            let _ = enqueue_pending_delete(&path, "monohub.exe");
+            None
+        }
+        DeleteOutcome::AlreadyGone | DeleteOutcome::Skipped(_) => None,
+    }
 }
 
 /// Sets or removes `HKCU\...\Run` entry for a suite utility, cleaning any legacy alias keys.
@@ -342,14 +471,18 @@ pub fn normalize_discovered_exe(path: &Path, expected_exe_name: &str) -> PathBuf
 pub fn extract_command_from_task_xml(raw_bytes: &[u8]) -> Option<PathBuf> {
     let text = if raw_bytes.len() >= 2 && raw_bytes[0] == 0xFF && raw_bytes[1] == 0xFE {
         let u16s: Vec<u16> = raw_bytes[2..]
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
             .collect();
         String::from_utf16_lossy(&u16s)
     } else if raw_bytes.len() >= 4 && raw_bytes[1] == 0 && raw_bytes[3] == 0 {
         let u16s: Vec<u16> = raw_bytes
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
             .collect();
         String::from_utf16_lossy(&u16s)
     } else {
@@ -575,6 +708,85 @@ pub fn discover_app_exe(
     None
 }
 
+/// Scans bounded standard locations (never full-disk) for any OTHER valid `.exe` copies
+/// of `spec` distinct from `primary_exe`, so `Detail` can show an unobtrusive notice.
+pub fn find_extra_app_copies(
+    spec: &SuiteAppSpec,
+    cfg: &HubConfig,
+    primary_exe: &Path,
+    running: Option<&RunningProcess>,
+    reg_path: Option<&PathBuf>,
+    task_path: Option<&PathBuf>,
+) -> Vec<PathBuf> {
+    let primary_norm = normalize_windows_path(primary_exe);
+    let mut seen: Vec<String> = vec![primary_norm];
+    let mut extras: Vec<PathBuf> = Vec::new();
+
+    let mut consider = |raw_cand: &Path| {
+        let cand = normalize_discovered_exe(raw_cand, spec.exe_name);
+        if !is_valid_pe_exe(&cand) {
+            return;
+        }
+        let norm = normalize_windows_path(&cand);
+        if !seen.contains(&norm) {
+            seen.push(norm);
+            extras.push(cand);
+        }
+    };
+
+    if let Some(run) = running {
+        for (_, maybe_p) in &run.instances {
+            if let Some(p) = maybe_p {
+                consider(p);
+            }
+        }
+    }
+    for p in [reg_path, task_path].into_iter().flatten() {
+        consider(p);
+    }
+
+    let managed = cfg.managed_exe_path(spec);
+    consider(&managed);
+
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        let base = PathBuf::from(local).join("mono");
+        dirs.push(base.clone());
+        dirs.push(base.join("bin"));
+    }
+    if let Ok(roaming) = std::env::var("APPDATA") {
+        let base = PathBuf::from(roaming).join("mono");
+        dirs.push(base.clone());
+        dirs.push(base.join("bin"));
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            dirs.push(dir);
+        }
+    }
+    for dir in dirs {
+        consider(&dir.join(spec.exe_name));
+    }
+
+    if let Ok(cur) = std::env::current_exe() {
+        if let Some(hub_dir) = cur.parent() {
+            consider(&hub_dir.join(spec.exe_name));
+            for root in [Some(hub_dir), hub_dir.parent()].into_iter().flatten() {
+                if let Ok(entries) = std::fs::read_dir(root) {
+                    for entry in entries.flatten() {
+                        let p = entry.path();
+                        if p.is_dir() {
+                            consider(&p.join(spec.exe_name));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    extras
+}
+
 /// Launches an app (or reveals/focuses it via its `SingleInstanceGuard` if already running).
 pub fn launch_app(exe_path: &Path, minimized: bool) -> Result<(), String> {
     launch_app_with_opts(exe_path, minimized, false)
@@ -607,47 +819,76 @@ unsafe extern "system" fn enum_close_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
     1
 }
 
-/// Gracefully stops all running instances of `exe_name` (`WM_CLOSE`, wait up to 1.2s,
-/// then `TerminateProcess` fallback). Returns `true` if at least one instance was running.
-pub fn stop_app_by_exe_name(exe_name: &str) -> bool {
+/// Returns PIDs of running instances of `exe_name` whose executable path matches `target_path`
+/// (resolved via canonicalized case-insensitive Windows path comparison).
+pub fn pids_matching_exe_path(exe_name: &str, target_path: &Path) -> Vec<u32> {
     let proc_map = scan_running_suite_processes();
     let Some(info) = proc_map.get(exe_name) else {
-        return false;
+        return Vec::new();
     };
-    if info.pids.is_empty() {
-        return false;
-    }
-
-    let pids = info.pids.clone();
-    unsafe {
-        let _ = EnumWindows(Some(enum_close_proc), &pids as *const Vec<u32> as LPARAM);
-    }
-
-    let deadline = Instant::now() + Duration::from_millis(1200);
-    while Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(80));
-        let now = scan_running_suite_processes();
-        if !now.contains_key(exe_name) {
-            return true;
-        }
-    }
-
-    // Fallback terminate remaining PIDs
-    let remaining = scan_running_suite_processes();
-    if let Some(rem) = remaining.get(exe_name) {
-        for &pid in &rem.pids {
-            unsafe {
-                let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
-                if !h.is_null() {
-                    let _ = TerminateProcess(h, 0);
-                    CloseHandle(h);
-                }
+    let mut matched = Vec::new();
+    for (pid, maybe_path) in &info.instances {
+        if let Some(p) = maybe_path {
+            let norm_p = normalize_discovered_exe(p, exe_name);
+            if is_same_path(&norm_p, target_path) || is_same_path(p, target_path) {
+                matched.push(*pid);
             }
         }
-        std::thread::sleep(Duration::from_millis(180));
+    }
+    matched
+}
+
+/// Requests graceful shutdown for each PID in `pids` via `Local\mono_shutdown_pid_<pid>`.
+/// If `allow_wm_close_fallback` is true (e.g. `monopress`, which genuinely exits on `WM_CLOSE`),
+/// falls back to `WM_CLOSE` when an older binary does not register the shutdown event.
+///
+/// Never calls `TerminateProcess` blindly: if any target PID fails to close within `timeout_ms`,
+/// returns `Err(...)` so the caller aborts cleanly and prompts the user to close the app manually.
+pub fn stop_pids_gracefully(
+    pids: &[u32],
+    allow_wm_close_fallback: bool,
+    timeout_ms: u32,
+) -> Result<bool, String> {
+    if pids.is_empty() {
+        return Ok(false);
     }
 
-    true
+    for &pid in pids {
+        match request_graceful_shutdown_pid(pid, timeout_ms) {
+            ShutdownResult::ExitedGracefully | ShutdownResult::AlreadyExited => {}
+            ShutdownResult::NotSupportedOrAccessDenied => {
+                if allow_wm_close_fallback {
+                    let single = vec![pid];
+                    unsafe {
+                        let _ =
+                            EnumWindows(Some(enum_close_proc), &single as *const Vec<u32> as LPARAM);
+                    }
+                    if wait_for_pid_exit(pid, timeout_ms) {
+                        continue;
+                    }
+                }
+                return Err(format!("PID {} does not support graceful shutdown or denied access", pid));
+            }
+            ShutdownResult::TimedOut => {
+                return Err(format!("PID {} did not exit within {} ms", pid, timeout_ms));
+            }
+        }
+    }
+
+    Ok(true)
+}
+
+/// Gracefully stops all running instances of `spec` without blind `TerminateProcess`.
+/// Returns `Ok(true)` if at least one instance was stopped cleanly, `Ok(false)` if none ran.
+pub fn stop_app_gracefully(spec: &SuiteAppSpec) -> Result<bool, String> {
+    let proc_map = scan_running_suite_processes();
+    let Some(info) = proc_map.get(spec.exe_name) else {
+        return Ok(false);
+    };
+    if info.pids.is_empty() {
+        return Ok(false);
+    }
+    stop_pids_gracefully(&info.pids, spec.id == "monopress", 3000)
 }
 
 pub fn open_folder_in_explorer(dir: &Path) {
@@ -675,6 +916,15 @@ mod tests {
     fn parse_unquoted_run_command_with_spaces_before_exe() {
         let p = parse_exe_from_run_value(r"C:\My Apps\mono\monocap.exe --minimized");
         assert_eq!(p, Some(PathBuf::from(r"C:\My Apps\mono\monocap.exe")));
+    }
+
+    #[test]
+    fn parse_unquoted_run_command_with_unicode_and_spaces() {
+        let p = parse_exe_from_run_value("C:\\Пользователи\\İstanbul\\monocap.EXE --minimized");
+        assert_eq!(
+            p,
+            Some(PathBuf::from("C:\\Пользователи\\İstanbul\\monocap.EXE"))
+        );
     }
 
     #[test]

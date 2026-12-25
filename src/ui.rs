@@ -6,45 +6,52 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    self, Align, Color32, FontFamily, FontId, Frame, Layout, Margin, Pos2, Rect, RichText,
-    Rounding, Sense, Stroke, Vec2, ViewportCommand,
+    self, Align, Color32, Frame, Layout, Margin, Pos2, Rect, RichText, Rounding, Sense, Stroke,
+    Vec2, ViewportCommand,
 };
+use mono_core::replace::{enqueue_pending_delete, safe_delete_exe_with_retries, DeleteOutcome};
 use mono_core::theme::{
-    clear_color, configure_fonts_and_style, handle_frameless_resize, BAR_EMPTY, BG_CANVAS,
-    BG_HOVER, BG_SURFACE, BORDER_SUBTLE, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
+    contrast_fg, font_mono, font_mono_medium, font_ui, font_ui_semibold, ThemeMode, ThemeSync,
+    ThemeTokens,
 };
 use mono_core::updater::{open_url, UpdaterConfig, UpdaterHandle};
 use mono_core::widgets::{
-    mini_tag, mono_card, toast_overlay, update_badge_interactive, update_modal_overlay,
-    update_settings_row,
+    toast_overlay, update_badge_interactive, update_modal_overlay, update_settings_row,
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use crate::catalog::{
-    default_install_dir, find_spec, AppRecord, HubConfig, SuiteAppSpec, SUITE_APPS, SUITE_HOTKEYS,
+    default_install_dir, find_spec, HubConfig, SuiteAppSpec, SUITE_APPS, SUITE_HOTKEYS,
     SUITE_LANDING_URL,
 };
 use crate::github::{
-    fetch_latest_release, install_or_update_app, is_newer_version, DownloadProgress, ReleaseInfo,
+    fetch_latest_release, install_or_replace_app, is_newer_version, DownloadProgress, InstallError,
+    InstallOutcome, ReleaseInfo,
 };
 use crate::i18n::Lang;
 use crate::tray::{AppTray, TrayAction};
 use crate::win_api::{
-    apply_dwm_style, discover_app_exe, hide_hwnd, inspect_app_autostart, is_autostart_enabled,
-    launch_app_with_opts, open_folder_in_explorer, park_hwnd_offscreen,
-    position_hwnd_on_cursor_monitor, scan_running_suite_processes, scan_task_scheduler_paths,
-    set_app_autostart, set_autostart, set_hwnd_topmost, show_hwnd_on_cursor_monitor,
-    spawn_hidden_poll_guard, stop_app_by_exe_name, wake_hidden_hwnd, ChildTraySuppressor,
-    RunningProcess, SingleInstanceGuard,
+    apply_dwm_style_for_theme, discover_app_exe, find_extra_app_copies, hide_hwnd,
+    inspect_app_autostart, is_autostart_enabled, launch_app_with_opts, open_folder_in_explorer,
+    park_hwnd_offscreen, position_popover_bottom_right, prepare_foreground_focus,
+    scan_running_suite_processes, scan_task_scheduler_paths, set_app_autostart, set_autostart,
+    set_hwnd_topmost, set_toolwindow_style, stop_app_gracefully, wake_hidden_hwnd,
+    ChildTraySuppressor, RunningProcess, SingleInstanceGuard,
 };
 
+pub const POPOVER_WIDTH: f32 = 368.0;
+pub const POPOVER_HEIGHT: f32 = 480.0;
+
 const SELF_AUTOSTART_KEY: &str = "Monohub";
+const TRAY_BLUR_DEBOUNCE_MS: u64 = 180;
+const SHOW_FOCUS_GRACE_MS: u64 = 240;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Tab {
-    Apps,
-    Hotkeys,
+enum View {
+    List,
     Settings,
+    Hotkeys,
+    Detail(&'static str),
 }
 
 enum WorkerMsg {
@@ -56,14 +63,24 @@ enum WorkerMsg {
     },
     InstallFinished {
         app_id: &'static str,
-        tag: String,
-        result: Result<String, String>,
+        result: Result<InstallOutcome, InstallError>,
+    },
+    StopFinished {
+        app_id: &'static str,
+        result: Result<bool, String>,
+    },
+    UninstallFinished {
+        app_id: &'static str,
+        result: Result<Option<PathBuf>, String>,
     },
 }
 
+#[derive(Default)]
 struct AppRuntimeState {
     exe_path: Option<PathBuf>,
     is_external: bool,
+    extra_copies: Vec<PathBuf>,
+    last_warning: Option<String>,
     running: Option<RunningProcess>,
     autostart: bool,
     release: Option<ReleaseInfo>,
@@ -73,42 +90,31 @@ struct AppRuntimeState {
     pending_toggle: Option<(bool, Instant)>,
 }
 
-impl Default for AppRuntimeState {
-    fn default() -> Self {
-        Self {
-            exe_path: None,
-            is_external: false,
-            running: None,
-            autostart: false,
-            release: None,
-            checking_release: false,
-            release_error: None,
-            downloading: None,
-            pending_toggle: None,
-        }
-    }
-}
-
 pub struct MonohubApp {
     cfg: HubConfig,
+    theme: ThemeSync,
     install_dir_buf: String,
-    tab: Tab,
+    view: View,
     states: HashMap<&'static str, AppRuntimeState>,
     task_paths: HashMap<&'static str, PathBuf>,
     last_proc_snap: HashMap<String, RunningProcess>,
     install_queue: VecDeque<&'static str>,
 
-    // Window & tray lifecycle
+    // Popover & tray lifecycle
     hwnd: isize,
     visible: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
     show_requested: Arc<AtomicBool>,
     instance_guard: Option<Arc<SingleInstanceGuard>>,
     tray_suppressor: Option<ChildTraySuppressor>,
-    dwm_applied: bool,
-    hide_after_first_frame: bool,
-    pending_reveal: bool,
-    always_on_top: bool,
+    start_minimized: bool,
+    initialized_first_frame: bool,
+    pinned: bool,
+    dialog_open: bool,
+    confirm_delete: Option<&'static str>,
+    last_blur: Option<Instant>,
+    shown_at: Option<Instant>,
+    pending_focus_frames: u8,
     force_quit: bool,
     self_autostart: bool,
     tray: Option<AppTray>,
@@ -130,11 +136,7 @@ impl MonohubApp {
         guard: SingleInstanceGuard,
         start_minimized: bool,
     ) -> Self {
-        configure_fonts_and_style(
-            &cc.egui_ctx,
-            include_bytes!("../assets/fonts/Inter-Regular.ttf"),
-            include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf"),
-        );
+        let theme = ThemeSync::load_and_apply(&cc.egui_ctx);
 
         let hwnd = cc
             .window_handle()
@@ -145,20 +147,19 @@ impl MonohubApp {
             })
             .unwrap_or(0);
 
-        if start_minimized {
-            park_hwnd_offscreen(hwnd);
-        } else {
-            position_hwnd_on_cursor_monitor(hwnd);
-            apply_dwm_style(hwnd);
-        }
+        // Hide from Alt+Tab and taskbar, apply Windows 11 8px DWM rounding + border,
+        // and park offscreen before Frame 0 so there is zero white flash.
+        set_toolwindow_style(hwnd);
+        apply_dwm_style_for_theme(hwnd, theme.tokens.is_dark, theme.tokens.border_colorref());
+        park_hwnd_offscreen(hwnd);
 
         let cfg = HubConfig::load();
         let install_dir_buf = cfg.install_dir.clone();
-        let visible = Arc::new(AtomicBool::new(!start_minimized));
+        let visible = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::new(AtomicBool::new(false));
         let show_requested = Arc::new(AtomicBool::new(false));
 
-        let tray = AppTray::new(cc.egui_ctx.clone(), visible.clone(), hwnd, cfg.lang).ok();
+        let tray = AppTray::new(cc.egui_ctx.clone(), hwnd, cfg.lang).ok();
         let tray_suppressor = if cfg.hide_child_trays {
             ChildTraySuppressor::acquire()
         } else {
@@ -170,7 +171,6 @@ impl MonohubApp {
         {
             let g = guard_arc.clone();
             let stop = stop_flag.clone();
-            let vis = visible.clone();
             let req = show_requested.clone();
             let ctx = cc.egui_ctx.clone();
             std::thread::spawn(move || {
@@ -180,25 +180,12 @@ impl MonohubApp {
                             break;
                         }
                         req.store(true, Ordering::Relaxed);
-                        vis.store(true, Ordering::Relaxed);
                         wake_hidden_hwnd(hwnd);
                         ctx.request_repaint();
                     }
                 }
             });
         }
-
-        spawn_hidden_poll_guard(
-            hwnd,
-            {
-                let v = visible.clone();
-                move || v.load(Ordering::Relaxed)
-            },
-            {
-                let s = stop_flag.clone();
-                move || s.load(Ordering::Relaxed)
-            },
-        );
 
         let check_self_updates = cfg.check_updates;
         let updater = UpdaterHandle::spawn_with_config(
@@ -229,10 +216,13 @@ impl MonohubApp {
         {
             let tx_ts = tx.clone();
             let ctx_ts = cc.egui_ctx.clone();
+            let vis_ts = visible.clone();
             std::thread::spawn(move || {
                 let tasks = scan_task_scheduler_paths();
                 let _ = tx_ts.send(WorkerMsg::TaskSchedulerPaths(tasks));
-                ctx_ts.request_repaint();
+                if vis_ts.load(Ordering::Relaxed) {
+                    ctx_ts.request_repaint();
+                }
             });
         }
 
@@ -240,8 +230,9 @@ impl MonohubApp {
 
         let mut app = Self {
             cfg,
+            theme,
             install_dir_buf,
-            tab: Tab::Apps,
+            view: View::List,
             states,
             task_paths: HashMap::new(),
             last_proc_snap: HashMap::new(),
@@ -252,10 +243,14 @@ impl MonohubApp {
             show_requested,
             instance_guard: Some(guard_arc),
             tray_suppressor,
-            dwm_applied: !start_minimized,
-            hide_after_first_frame: start_minimized,
-            pending_reveal: !start_minimized,
-            always_on_top: false,
+            start_minimized,
+            initialized_first_frame: false,
+            pinned: false,
+            dialog_open: false,
+            confirm_delete: None,
+            last_blur: None,
+            shown_at: None,
+            pending_focus_frames: 0,
             force_quit: false,
             self_autostart,
             tray,
@@ -277,6 +272,13 @@ impl MonohubApp {
         app
     }
 
+    fn suppress_autohide(&self) -> bool {
+        self.pinned
+            || self.updater.snapshot().modal_open
+            || self.confirm_delete.is_some()
+            || self.dialog_open
+    }
+
     fn show_toast(&mut self, msg: impl Into<String>) {
         self.toast = Some((msg.into(), Instant::now() + Duration::from_secs(3)));
     }
@@ -289,6 +291,41 @@ impl MonohubApp {
         } else {
             self.tray_suppressor = None;
         }
+    }
+
+    fn show_popover(&mut self, ctx: &egui::Context) {
+        self.theme.sync_now(ctx, self.hwnd);
+        let t = self.theme.tokens;
+        set_toolwindow_style(self.hwnd);
+        position_popover_bottom_right(
+            self.hwnd,
+            POPOVER_WIDTH,
+            POPOVER_HEIGHT,
+            ctx.pixels_per_point(),
+            10.0,
+        );
+        apply_dwm_style_for_theme(self.hwnd, t.is_dark, t.border_colorref());
+        set_hwnd_topmost(self.hwnd, true);
+        prepare_foreground_focus(self.hwnd);
+        ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(ViewportCommand::Focus);
+        self.visible.store(true, Ordering::Relaxed);
+        self.shown_at = Some(Instant::now());
+        self.pending_focus_frames = 2;
+        self.trigger_process_scan(ctx);
+        ctx.request_repaint();
+    }
+
+    fn hide_popover(&mut self, ctx: &egui::Context, from_blur: bool) {
+        if from_blur {
+            self.last_blur = Some(Instant::now());
+        }
+        self.visible.store(false, Ordering::Relaxed);
+        self.pending_focus_frames = 0;
+        self.confirm_delete = None;
+        set_hwnd_topmost(self.hwnd, false);
+        ctx.send_viewport_cmd(ViewportCommand::Visible(false));
+        hide_hwnd(self.hwnd);
     }
 
     fn apply_process_snapshot(&mut self, snap: HashMap<String, RunningProcess>) {
@@ -314,16 +351,21 @@ impl MonohubApp {
                 task_path.as_ref(),
             );
 
-            // Clean stale config path if file was deleted, and persist active process paths
             match &discovered {
                 Some(d) => {
-                    if d.stale_config_cleared || d.from_running_process {
+                    if !d.is_external {
+                        if let Some(entry) = self.cfg.apps.get_mut(spec.id) {
+                            if entry.custom_path.take().is_some() {
+                                cfg_dirty = true;
+                            }
+                        }
+                    } else if d.stale_config_cleared || d.from_running_process {
                         let new_str = d.path.to_string_lossy().to_string();
                         let entry = self
                             .cfg
                             .apps
                             .entry(spec.id.to_string())
-                            .or_insert_with(AppRecord::default);
+                            .or_default();
                         if entry.custom_path.as_deref() != Some(new_str.as_str()) {
                             entry.custom_path = Some(new_str);
                             cfg_dirty = true;
@@ -339,6 +381,20 @@ impl MonohubApp {
                 }
             }
 
+            let extras = discovered
+                .as_ref()
+                .map(|d| {
+                    find_extra_app_copies(
+                        spec,
+                        &self.cfg,
+                        &d.path,
+                        running.as_ref(),
+                        reg_path.as_ref(),
+                        task_path.as_ref(),
+                    )
+                })
+                .unwrap_or_default();
+
             if let Some(st) = self.states.get_mut(spec.id) {
                 let actual_on = running.is_some();
                 if let Some((target, until)) = st.pending_toggle {
@@ -348,6 +404,7 @@ impl MonohubApp {
                 }
                 st.running = running;
                 st.autostart = auto_on;
+                st.extra_copies = extras;
                 if let Some(d) = discovered {
                     st.exe_path = Some(d.path);
                     st.is_external = d.is_external;
@@ -371,11 +428,14 @@ impl MonohubApp {
         let tx = self.tx.clone();
         let busy = self.proc_scan_busy.clone();
         let ctx_c = ctx.clone();
+        let vis = self.visible.clone();
         std::thread::spawn(move || {
             let snap = scan_running_suite_processes();
             let _ = tx.send(WorkerMsg::ProcessSnapshot(snap));
             busy.store(false, Ordering::SeqCst);
-            ctx_c.request_repaint();
+            if vis.load(Ordering::Relaxed) {
+                ctx_c.request_repaint();
+            }
         });
     }
 
@@ -390,105 +450,22 @@ impl MonohubApp {
             }
             let tx = self.tx.clone();
             let ctx_c = ctx.clone();
+            let vis = self.visible.clone();
             std::thread::spawn(move || {
                 let res = fetch_latest_release(spec);
                 let _ = tx.send(WorkerMsg::ReleaseResult {
                     app_id: spec.id,
                     result: res,
                 });
-                ctx_c.request_repaint();
+                if vis.load(Ordering::Relaxed) {
+                    ctx_c.request_repaint();
+                }
             });
         }
     }
 
     fn has_active_download(&self) -> bool {
         self.states.values().any(|s| s.downloading.is_some())
-    }
-
-    /// Enqueues an install (if missing) or in-place update (only if newer release exists).
-    /// Strictly refuses duplicate downloads when already installed with no update available.
-    fn enqueue_install_or_update(&mut self, app_id: &'static str, ctx: &egui::Context) {
-        let Some(spec) = find_spec(app_id) else {
-            return;
-        };
-        let Some(st) = self.states.get(app_id) else {
-            return;
-        };
-        if st.downloading.is_some() {
-            return;
-        }
-        let is_installed = st.exe_path.is_some();
-        if is_installed && !self.is_update_available(spec) {
-            return;
-        }
-        if !self.install_queue.contains(&app_id) {
-            self.install_queue.push_back(app_id);
-        }
-        self.pump_install_queue(ctx);
-    }
-
-    fn pump_install_queue(&mut self, ctx: &egui::Context) {
-        if self.has_active_download() {
-            return;
-        }
-        let Some(app_id) = self.install_queue.pop_front() else {
-            return;
-        };
-        let Some(spec) = find_spec(app_id) else {
-            return;
-        };
-
-        let (release, existing_target) = self
-            .states
-            .get(app_id)
-            .map(|s| (s.release.clone(), s.exe_path.clone()))
-            .unwrap_or((None, None));
-
-        let expected_size = release.as_ref().map(|r| r.exe_size).unwrap_or(0);
-        let prog = DownloadProgress::new(expected_size);
-        if let Some(st) = self.states.get_mut(app_id) {
-            st.downloading = Some(prog.clone());
-        }
-
-        let cfg_clone = self.cfg.clone();
-        let tx = self.tx.clone();
-        let ctx_c = ctx.clone();
-
-        std::thread::spawn(move || {
-            let rel_res = match release {
-                Some(r) => Ok(r),
-                None => fetch_latest_release(spec),
-            };
-            match rel_res {
-                Ok(rel) => {
-                    let tag = rel.tag_name.clone();
-                    let ctx_prog = ctx_c.clone();
-                    let res = install_or_update_app(
-                        spec,
-                        &rel,
-                        existing_target.as_deref(),
-                        &cfg_clone,
-                        &prog,
-                        move || {
-                            ctx_prog.request_repaint();
-                        },
-                    );
-                    let _ = tx.send(WorkerMsg::InstallFinished {
-                        app_id,
-                        tag,
-                        result: res,
-                    });
-                }
-                Err(e) => {
-                    let _ = tx.send(WorkerMsg::InstallFinished {
-                        app_id,
-                        tag: String::new(),
-                        result: Err(e),
-                    });
-                }
-            }
-            ctx_c.request_repaint();
-        });
     }
 
     fn is_update_available(&self, spec: &SuiteAppSpec) -> bool {
@@ -512,13 +489,93 @@ impl MonohubApp {
         }
     }
 
+    fn enqueue_install_or_update(&mut self, app_id: &'static str, ctx: &egui::Context) {
+        let Some(spec) = find_spec(app_id) else {
+            return;
+        };
+        let Some(st) = self.states.get(app_id) else {
+            return;
+        };
+        if st.downloading.is_some() {
+            return;
+        }
+        if st.exe_path.is_some() && !st.is_external && !self.is_update_available(spec) {
+            return;
+        }
+        if !self.install_queue.contains(&app_id) {
+            self.install_queue.push_back(app_id);
+        }
+        self.pump_install_queue(ctx);
+    }
+
+    fn pump_install_queue(&mut self, ctx: &egui::Context) {
+        if self.has_active_download() {
+            return;
+        }
+        let Some(app_id) = self.install_queue.pop_front() else {
+            return;
+        };
+        let Some(spec) = find_spec(app_id) else {
+            return;
+        };
+
+        let (release, old_path) = self
+            .states
+            .get(app_id)
+            .map(|s| (s.release.clone(), s.exe_path.clone()))
+            .unwrap_or((None, None));
+
+        let expected_size = release.as_ref().map(|r| r.exe_size).unwrap_or(0);
+        let prog = DownloadProgress::new(expected_size);
+        if let Some(st) = self.states.get_mut(app_id) {
+            st.downloading = Some(prog.clone());
+            st.last_warning = None;
+        }
+
+        let cfg_clone = self.cfg.clone();
+        let tx = self.tx.clone();
+        let ctx_c = ctx.clone();
+
+        std::thread::spawn(move || {
+            let rel_res = match release {
+                Some(r) => Ok(r),
+                None => fetch_latest_release(spec).map_err(InstallError::Network),
+            };
+            match rel_res {
+                Ok(rel) => {
+                    let ctx_prog = ctx_c.clone();
+                    let res = install_or_replace_app(
+                        spec,
+                        &rel,
+                        old_path.as_deref(),
+                        &cfg_clone,
+                        &prog,
+                        move || {
+                            ctx_prog.request_repaint();
+                        },
+                    );
+                    let _ = tx.send(WorkerMsg::InstallFinished {
+                        app_id,
+                        result: res,
+                    });
+                }
+                Err(e) => {
+                    let _ = tx.send(WorkerMsg::InstallFinished {
+                        app_id,
+                        result: Err(e),
+                    });
+                }
+            }
+            ctx_c.request_repaint();
+        });
+    }
+
     fn toggle_app_running(
         &mut self,
         spec: &'static SuiteAppSpec,
         turn_on: bool,
         ctx: &egui::Context,
     ) {
-        let lang = self.cfg.lang;
         let exe_path = self.states.get(spec.id).and_then(|s| s.exe_path.clone());
         let Some(exe) = exe_path else {
             return;
@@ -529,9 +586,6 @@ impl MonohubApp {
         }
 
         if turn_on {
-            // Do not pass `--no-tray`: child apps dynamically follow the
-            // `Local\monohub_hide_child_trays` mutex so their tray icons return
-            // automatically if monohub exits or the setting is turned off.
             if let Err(e) = launch_app_with_opts(&exe, true, false) {
                 self.show_toast(e);
             } else {
@@ -545,18 +599,17 @@ impl MonohubApp {
                 });
             }
         } else {
-            let exe_name = spec.exe_name;
             let tx = self.tx.clone();
             let ctx_c = ctx.clone();
             std::thread::spawn(move || {
-                let _ = stop_app_by_exe_name(exe_name);
+                let res = stop_app_gracefully(spec);
+                let _ = tx.send(WorkerMsg::StopFinished {
+                    app_id: spec.id,
+                    result: res,
+                });
                 let snap = scan_running_suite_processes();
                 let _ = tx.send(WorkerMsg::ProcessSnapshot(snap));
                 ctx_c.request_repaint();
-            });
-            self.show_toast(match lang {
-                Lang::Ru => format!("{} остановлен", spec.name),
-                Lang::En => format!("{} stopped", spec.name),
             });
         }
     }
@@ -573,12 +626,43 @@ impl MonohubApp {
                 self.trigger_process_scan(ctx);
             }
         } else {
-            self.reveal_window();
             self.show_toast(match self.cfg.lang {
-                Lang::Ru => format!("{} не установлен", spec.name),
-                Lang::En => format!("{} is not installed", spec.name),
+                Lang::Ru => format!("{} не установлен", spec.short_name),
+                Lang::En => format!("{} is not installed", spec.short_name),
             });
         }
+    }
+
+    fn uninstall_app(&mut self, spec: &'static SuiteAppSpec, ctx: &egui::Context) {
+        let Some(exe) = self.states.get(spec.id).and_then(|s| s.exe_path.clone()) else {
+            return;
+        };
+        let tx = self.tx.clone();
+        let ctx_c = ctx.clone();
+        let app_id = spec.id;
+        std::thread::spawn(move || {
+            if let Err(e) = stop_app_gracefully(spec) {
+                let _ = tx.send(WorkerMsg::UninstallFinished {
+                    app_id,
+                    result: Err(e),
+                });
+                ctx_c.request_repaint();
+                return;
+            }
+            let _ = set_app_autostart(spec, &exe, false);
+            let res = match safe_delete_exe_with_retries(&exe, None, spec.exe_name) {
+                DeleteOutcome::Deleted | DeleteOutcome::AlreadyGone => Ok(None),
+                DeleteOutcome::Locked { path, .. } => {
+                    let _ = enqueue_pending_delete(&path, spec.exe_name);
+                    Ok(Some(path))
+                }
+                DeleteOutcome::Skipped(reason) => {
+                    Err(format!("Protected file skipped: {:?}", reason))
+                }
+            };
+            let _ = tx.send(WorkerMsg::UninstallFinished { app_id, result: res });
+            ctx_c.request_repaint();
+        });
     }
 
     fn launch_all_minimized(&mut self, ctx: &egui::Context) {
@@ -602,10 +686,7 @@ impl MonohubApp {
         } else {
             self.cfg
                 .lang
-                .pick(
-                    "Все установленные утилиты уже запущены",
-                    "All installed apps already running",
-                )
+                .pick("Все установленные уже запущены", "All installed already running")
                 .to_string()
         };
         self.show_toast(msg);
@@ -616,29 +697,21 @@ impl MonohubApp {
         let lang = self.cfg.lang;
         let tx = self.tx.clone();
         let ctx_c = ctx.clone();
-        self.show_toast(lang.pick("Останавливаем утилиты mono...", "Stopping mono utilities..."));
+        self.show_toast(lang.pick("Останавливаем утилиты…", "Stopping utilities…"));
         std::thread::spawn(move || {
             for spec in SUITE_APPS {
-                let _ = stop_app_by_exe_name(spec.exe_name);
+                let res = stop_app_gracefully(spec);
+                if res.is_err() {
+                    let _ = tx.send(WorkerMsg::StopFinished {
+                        app_id: spec.id,
+                        result: res,
+                    });
+                }
             }
             let snap = scan_running_suite_processes();
             let _ = tx.send(WorkerMsg::ProcessSnapshot(snap));
             ctx_c.request_repaint();
         });
-    }
-
-    fn hide_to_tray(&mut self) {
-        self.visible.store(false, Ordering::Relaxed);
-        hide_hwnd(self.hwnd);
-    }
-
-    fn reveal_window(&mut self) {
-        self.visible.store(true, Ordering::Relaxed);
-        if !self.dwm_applied {
-            apply_dwm_style(self.hwnd);
-            self.dwm_applied = true;
-        }
-        show_hwnd_on_cursor_monitor(self.hwnd, self.always_on_top);
     }
 
     fn drain_worker_messages(&mut self, ctx: &egui::Context) {
@@ -666,40 +739,127 @@ impl MonohubApp {
                         }
                     }
                 }
-                WorkerMsg::InstallFinished {
-                    app_id,
-                    tag,
-                    result,
-                } => {
+                WorkerMsg::InstallFinished { app_id, result } => {
                     if let Some(st) = self.states.get_mut(app_id) {
                         st.downloading = None;
                     }
+                    let spec_opt = find_spec(app_id);
+                    let short = spec_opt.map(|s| s.short_name).unwrap_or(app_id);
+                    let lang = self.cfg.lang;
                     match result {
-                        Ok(installed_path) => {
+                        Ok(outcome) => {
                             let entry = self
                                 .cfg
                                 .apps
                                 .entry(app_id.to_string())
-                                .or_insert_with(AppRecord::default);
-                            entry.installed_tag = Some(tag.clone());
-                            entry.custom_path = Some(installed_path);
+                                .or_default();
+                            entry.installed_tag = Some(outcome.tag.clone());
+                            // Managed binary is now canonical primary; clear any old `ext` path
+                            entry.custom_path = None;
                             self.cfg.save();
-                            let msg = match self.cfg.lang {
-                                Lang::Ru => format!("{} {} установлен", app_id, tag),
-                                Lang::En => format!("{} {} installed", app_id, tag),
-                            };
-                            self.show_toast(msg);
+
+                            let first_warn = outcome
+                                .warnings
+                                .first()
+                                .map(|w| w.user_message(lang));
+                            if let Some(st) = self.states.get_mut(app_id) {
+                                st.exe_path = Some(outcome.managed_path);
+                                st.is_external = false;
+                                st.last_warning = first_warn.clone();
+                            }
+
+                            if let Some(warn_msg) = first_warn {
+                                self.show_toast(warn_msg);
+                            } else if outcome.restarted {
+                                self.show_toast(match lang {
+                                    Lang::Ru => format!("{} {} обновлён и перезапущен", short, outcome.tag),
+                                    Lang::En => format!("{} {} updated and restarted", short, outcome.tag),
+                                });
+                            } else {
+                                self.show_toast(match lang {
+                                    Lang::Ru => format!("{} {} установлен", short, outcome.tag),
+                                    Lang::En => format!("{} {} installed", short, outcome.tag),
+                                });
+                            }
                             need_rescan = true;
                         }
                         Err(e) => {
-                            let msg = match self.cfg.lang {
-                                Lang::Ru => format!("Ошибка {}: {}", app_id, e),
-                                Lang::En => format!("{} failed: {}", app_id, e),
-                            };
-                            self.show_toast(msg);
+                            // Never alter cfg.apps on failure: old_path stays primary & intact
+                            let msg = e.user_message(lang);
+                            if let Some(st) = self.states.get_mut(app_id) {
+                                st.last_warning = Some(msg.clone());
+                            }
+                            self.show_toast(format!("{}: {}", short, msg));
                         }
                     }
                     self.pump_install_queue(ctx);
+                }
+                WorkerMsg::StopFinished { app_id, result } => {
+                    let spec_opt = find_spec(app_id);
+                    let short = spec_opt.map(|s| s.short_name).unwrap_or(app_id);
+                    let full = spec_opt.map(|s| s.full_name).unwrap_or(app_id);
+                    let lang = self.cfg.lang;
+                    match result {
+                        Ok(true) => {
+                            self.show_toast(match lang {
+                                Lang::Ru => format!("{} остановлен", short),
+                                Lang::En => format!("{} stopped", short),
+                            });
+                        }
+                        Ok(false) => {}
+                        Err(_) => {
+                            if let Some(st) = self.states.get_mut(app_id) {
+                                st.pending_toggle = None;
+                            }
+                            self.show_toast(match lang {
+                                Lang::Ru => format!("Закройте {} вручную", full),
+                                Lang::En => format!("Close {} manually", full),
+                            });
+                        }
+                    }
+                }
+                WorkerMsg::UninstallFinished { app_id, result } => {
+                    let spec_opt = find_spec(app_id);
+                    let short = spec_opt.map(|s| s.short_name).unwrap_or(app_id);
+                    let full = spec_opt.map(|s| s.full_name).unwrap_or(app_id);
+                    let lang = self.cfg.lang;
+                    match result {
+                        Ok(None) => {
+                            self.cfg.apps.remove(app_id);
+                            self.cfg.save();
+                            self.confirm_delete = None;
+                            self.show_toast(match lang {
+                                Lang::Ru => format!("{} удалён", short),
+                                Lang::En => format!("{} removed", short),
+                            });
+                            need_rescan = true;
+                        }
+                        Ok(Some(queued_path)) => {
+                            self.cfg.apps.remove(app_id);
+                            self.cfg.save();
+                            self.confirm_delete = None;
+                            self.show_toast(match lang {
+                                Lang::Ru => format!(
+                                    "{} занят — удалится при следующем запуске ({})",
+                                    short,
+                                    queued_path.display()
+                                ),
+                                Lang::En => format!(
+                                    "{} locked — queued for cleanup ({})",
+                                    short,
+                                    queued_path.display()
+                                ),
+                            });
+                            need_rescan = true;
+                        }
+                        Err(_) => {
+                            self.confirm_delete = None;
+                            self.show_toast(match lang {
+                                Lang::Ru => format!("Закройте {} вручную и повторите", full),
+                                Lang::En => format!("Close {} manually and retry", full),
+                            });
+                        }
+                    }
                 }
             }
         }
@@ -712,11 +872,33 @@ impl MonohubApp {
         let actions = self.tray.as_ref().map(|t| t.poll()).unwrap_or_default();
         for action in actions {
             match action {
-                TrayAction::Show => self.reveal_window(),
-                TrayAction::OpenApp(id) => self.open_or_reveal_app(id, ctx),
-                TrayAction::LaunchAll => self.launch_all_minimized(ctx),
-                TrayAction::StopAll => self.stop_all_apps(ctx),
-                TrayAction::OpenFolder => open_folder_in_explorer(&self.cfg.install_dir_path()),
+                TrayAction::Toggle => {
+                    if self.visible.load(Ordering::Relaxed) {
+                        self.hide_popover(ctx, false);
+                    } else {
+                        // Debounce 180ms after focus-loss hide so clicking the tray icon
+                        // to close the open popover never immediately reopens it.
+                        let recently_blurred = self
+                            .last_blur
+                            .map(|t| t.elapsed() < Duration::from_millis(TRAY_BLUR_DEBOUNCE_MS))
+                            .unwrap_or(false);
+                        if !recently_blurred {
+                            self.show_popover(ctx);
+                        }
+                    }
+                }
+                TrayAction::Show => {
+                    self.show_popover(ctx);
+                }
+                TrayAction::StopAll => {
+                    self.stop_all_apps(ctx);
+                }
+                TrayAction::CheckUpdates => {
+                    self.show_popover(ctx);
+                    self.refresh_all_releases(ctx);
+                    self.updater.check_now();
+                    self.show_toast(self.cfg.lang.pick("Проверяем обновления…", "Checking updates…"));
+                }
                 TrayAction::Quit => {
                     self.force_quit = true;
                     ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -725,148 +907,203 @@ impl MonohubApp {
         }
     }
 
-    fn render_top_bar(&mut self, ctx: &egui::Context) {
+    // ─────────────────────────────────────────────────────────────────────────
+    // Header (38-40px): `mono.` left | total RAM + Hotkeys, Settings, Pin right
+    // ─────────────────────────────────────────────────────────────────────────
+    fn render_header(&mut self, ctx: &egui::Context, t: ThemeTokens) {
         let lang = self.cfg.lang;
-        let running_count = self.states.values().filter(|s| s.running.is_some()).count();
         let total_ram: f32 = self
             .states
             .values()
             .filter_map(|s| s.running.as_ref())
             .map(|r| r.ram_mb())
             .sum();
+
+        egui::TopBottomPanel::top("mono_popover_header")
+            .exact_height(40.0)
+            .frame(
+                Frame::none()
+                    .fill(t.surface)
+                    .inner_margin(Margin::symmetric(12.0, 0.0)),
+            )
+            .show(ctx, |ui| {
+                // Allow dragging only when pinned
+                if self.pinned {
+                    let drag = ui.interact(
+                        ui.max_rect(),
+                        egui::Id::new("mono_header_drag"),
+                        Sense::drag(),
+                    );
+                    if drag.drag_started() {
+                        ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+                    }
+                }
+
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+
+                    if self.view == View::List {
+                        // Brand mark + `mono.`
+                        draw_brand_mark(ui, t);
+                        ui.label(
+                            RichText::new("mono.")
+                                .font(font_mono_medium(14.0))
+                                .color(t.text),
+                        );
+                    } else {
+                        if back_btn(ui, t, lang.pick("← Назад", "← Back")).clicked() {
+                            self.confirm_delete = None;
+                            self.view = View::List;
+                        }
+                        let sub_title = match self.view {
+                            View::Settings => lang.pick("Настройки", "Settings"),
+                            View::Hotkeys => lang.pick("Хоткеи", "Hotkeys"),
+                            View::Detail(id) => find_spec(id).map(|s| s.full_name).unwrap_or(""),
+                            View::List => "",
+                        };
+                        ui.label(
+                            RichText::new(sub_title)
+                                .font(font_mono_medium(12.5))
+                                .color(t.muted),
+                        );
+                    }
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+
+                        // Pin toggle
+                        if header_icon_btn(ui, t, HeaderIcon::Pin, self.pinned)
+                            .on_hover_text(if self.pinned {
+                                lang.pick("Открепить окно", "Unpin window")
+                            } else {
+                                lang.pick("Закрепить поверх окон", "Pin window")
+                            })
+                            .clicked()
+                        {
+                            self.pinned = !self.pinned;
+                        }
+
+                        // Settings toggle
+                        let in_settings = self.view == View::Settings;
+                        if header_icon_btn(ui, t, HeaderIcon::Settings, in_settings)
+                            .on_hover_text(lang.pick("Настройки", "Settings"))
+                            .clicked()
+                        {
+                            self.confirm_delete = None;
+                            self.view = if in_settings { View::List } else { View::Settings };
+                        }
+
+                        // Hotkeys toggle
+                        let in_hotkeys = self.view == View::Hotkeys;
+                        if header_icon_btn(ui, t, HeaderIcon::Hotkeys, in_hotkeys)
+                            .on_hover_text(lang.pick("Хоткеи", "Hotkeys"))
+                            .clicked()
+                        {
+                            self.confirm_delete = None;
+                            self.view = if in_hotkeys { View::List } else { View::Hotkeys };
+                        }
+
+                        // Total RAM on List view
+                        if self.view == View::List && total_ram > 0.5 {
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new(format!("{:.0} MB", total_ram))
+                                    .font(font_mono(11.0))
+                                    .color(t.muted),
+                            );
+                        }
+                    });
+                });
+
+                // 1px bottom hairline
+                let rect = ui.max_rect();
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(rect.left() - 12.0, rect.bottom() - 0.5),
+                        Pos2::new(rect.right() + 12.0, rect.bottom() - 0.5),
+                    ],
+                    Stroke::new(1.0_f32, t.border),
+                );
+            });
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // Footer (30px): version + self-update badge | `Обновить N` when updates exist
+    // ─────────────────────────────────────────────────────────────────────────
+    fn render_footer(&mut self, ctx: &egui::Context, t: ThemeTokens) {
+        let lang = self.cfg.lang;
         let updates_available: Vec<&'static str> = SUITE_APPS
             .iter()
             .filter(|s| self.is_update_available(s))
             .map(|s| s.id)
             .collect();
+        let any_checking = self.states.values().any(|s| s.checking_release);
 
-        egui::TopBottomPanel::top("monohub_top_bar")
+        egui::TopBottomPanel::bottom("mono_popover_footer")
+            .exact_height(32.0)
             .frame(
                 Frame::none()
-                    .fill(BG_CANVAS)
-                    .inner_margin(Margin::symmetric(16.0, 10.0))
-                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE)),
+                    .fill(t.surface)
+                    .inner_margin(Margin::symmetric(12.0, 0.0)),
             )
             .show(ctx, |ui| {
-                let bar_resp = ui.interact(
-                    ui.max_rect(),
-                    egui::Id::new("monohub_title_drag"),
-                    Sense::drag(),
+                // 1px top hairline
+                let rect = ui.max_rect();
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(rect.left() - 12.0, rect.top() + 0.5),
+                        Pos2::new(rect.right() + 12.0, rect.top() + 0.5),
+                    ],
+                    Stroke::new(1.0_f32, t.border),
                 );
-                if bar_resp.drag_started() {
-                    ctx.send_viewport_cmd(ViewportCommand::StartDrag);
-                }
 
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-
-                    let (dot_rect, _) =
-                        ui.allocate_exact_size(Vec2::new(10.0, 10.0), Sense::hover());
-                    ui.painter()
-                        .rect_filled(dot_rect, Rounding::same(3.0), TEXT_PRIMARY);
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
 
                     ui.label(
-                        RichText::new("monohub")
-                            .font(FontId::new(14.5, FontFamily::Monospace))
-                            .strong()
-                            .color(TEXT_PRIMARY),
+                        RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+                            .font(font_mono(10.5))
+                            .color(t.muted),
                     );
 
-                    let stat_txt = if running_count > 0 {
-                        format!("{}/{} · {:.0} MB", running_count, SUITE_APPS.len(), total_ram)
-                    } else {
-                        format!("0/{}", SUITE_APPS.len())
-                    };
-                    mini_tag(ui, &stat_txt);
-
-                    ui.add_space(6.0);
-
-                    if pill_tab(ui, lang.pick("Утилиты", "Apps"), self.tab == Tab::Apps).clicked() {
-                        self.tab = Tab::Apps;
-                    }
-                    if pill_tab(ui, lang.pick("Хоткеи", "Hotkeys"), self.tab == Tab::Hotkeys)
-                        .clicked()
-                    {
-                        self.tab = Tab::Hotkeys;
-                    }
-                    if pill_tab(
-                        ui,
-                        lang.pick("Настройки", "Settings"),
-                        self.tab == Tab::Settings,
-                    )
-                    .clicked()
-                    {
-                        self.tab = Tab::Settings;
-                    }
+                    update_badge_interactive(ui, &self.updater, lang == Lang::Ru, 20.0);
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
 
-                        if icon_btn(ui, "×", false)
-                            .on_hover_text(if self.cfg.close_to_tray {
-                                lang.pick("Скрыть в трей", "Hide to tray")
-                            } else {
-                                lang.pick("Выход", "Quit")
-                            })
-                            .clicked()
-                        {
-                            if self.cfg.close_to_tray {
-                                self.hide_to_tray();
-                            } else {
-                                self.force_quit = true;
-                                ctx.send_viewport_cmd(ViewportCommand::Close);
-                            }
-                        }
-
-                        if icon_btn(ui, "—", false)
-                            .on_hover_text(lang.pick("Свернуть в трей", "Minimize to tray"))
-                            .clicked()
-                        {
-                            self.hide_to_tray();
-                        }
-
-                        if small_btn(ui, "pin", self.always_on_top)
-                            .on_hover_text(lang.pick("Поверх окон", "Always on top"))
-                            .clicked()
-                        {
-                            self.always_on_top = !self.always_on_top;
-                            set_hwnd_topmost(self.hwnd, self.always_on_top);
-                        }
-
-                        if small_btn(ui, lang.code(), false)
-                            .on_hover_text(lang.pick("Сменить язык", "Switch language"))
-                            .clicked()
-                        {
-                            self.cfg.lang = self.cfg.lang.toggle();
-                            self.cfg.save();
-                            if let Some(ref tray) = self.tray {
-                                tray.set_lang(self.cfg.lang);
-                            }
-                        }
-
-                        let any_checking = self.states.values().any(|s| s.checking_release);
-                        if icon_btn(ui, if any_checking { "·" } else { "↻" }, false)
-                            .on_hover_text(lang.pick(
-                                "Обновить список релизов GitHub",
-                                "Refresh GitHub Releases",
-                            ))
-                            .clicked()
-                        {
-                            self.refresh_all_releases(ctx);
-                            self.trigger_process_scan(ctx);
-                        }
-
-                        update_badge_interactive(ui, &self.updater, lang == Lang::Ru, 24.0);
-
                         if !updates_available.is_empty() {
-                            let label = match lang {
-                                Lang::Ru => format!("↑ Обновить ({})", updates_available.len()),
-                                Lang::En => format!("↑ Update ({})", updates_available.len()),
+                            let lbl = match lang {
+                                Lang::Ru => format!("Обновить {}", updates_available.len()),
+                                Lang::En => format!("Update {}", updates_available.len()),
                             };
-                            if primary_pill_btn(ui, &label, 24.0).clicked() {
+                            let btn = egui::Button::new(
+                                RichText::new(lbl).font(font_ui_semibold(11.0)).color(t.warn),
+                            )
+                            .fill(t.elevated)
+                            .stroke(Stroke::new(1.0_f32, t.border_strong))
+                            .rounding(Rounding::same(t.radius_control))
+                            .min_size(Vec2::new(0.0, 22.0));
+                            if ui.add(btn).clicked() {
                                 for id in updates_available {
                                     self.enqueue_install_or_update(id, ctx);
                                 }
+                            }
+                        } else {
+                            let sym = if any_checking { "…" } else { "↻" };
+                            let btn = egui::Button::new(
+                                RichText::new(sym).font(font_mono(11.5)).color(t.muted),
+                            )
+                            .fill(Color32::TRANSPARENT)
+                            .stroke(Stroke::NONE)
+                            .rounding(Rounding::same(t.radius_control))
+                            .min_size(Vec2::new(22.0, 22.0));
+                            if ui
+                                .add(btn)
+                                .on_hover_text(lang.pick("Проверить обновления", "Check updates"))
+                                .clicked()
+                            {
+                                self.refresh_all_releases(ctx);
+                                self.trigger_process_scan(ctx);
                             }
                         }
                     });
@@ -874,9 +1111,11 @@ impl MonohubApp {
             });
     }
 
-    fn render_apps_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+    // ─────────────────────────────────────────────────────────────────────────
+    // View::List — 7 flat rows (50-52px), 1px dividers, elevated hover only
+    // ─────────────────────────────────────────────────────────────────────────
+    fn render_list_view(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, t: ThemeTokens) {
         let lang = self.cfg.lang;
-        // Install All strictly targets ONLY utilities not yet discovered anywhere (neither local nor ext)
         let missing: Vec<&'static str> = SUITE_APPS
             .iter()
             .filter(|s| {
@@ -887,50 +1126,50 @@ impl MonohubApp {
             })
             .map(|s| s.id)
             .collect();
-        let installed_count = SUITE_APPS.len() - missing.len();
         let running_count = self.states.values().filter(|s| s.running.is_some()).count();
+        let installed_count = SUITE_APPS.len() - missing.len();
 
-        mono_card(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
+        // Zero vertical spacing so flat rows sit flush against their 1px dividers
+        ui.spacing_mut().item_spacing.y = 0.0;
+
+        // Compact status + batch strip (34px)
+        let (strip_rect, _) =
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), Sense::hover());
+        ui.allocate_new_ui(
+            egui::UiBuilder::new().max_rect(strip_rect.shrink2(Vec2::new(12.0, 0.0))),
+            |ui| {
+            ui.horizontal_centered(|ui| {
+                let status_str = match lang {
+                    Lang::Ru => format!("{}/{} запущено", running_count, installed_count),
+                    Lang::En => format!("{}/{} running", running_count, installed_count),
+                };
                 ui.label(
-                    RichText::new(lang.pick("ЛИНЕЙКА MONO", "MONO SUITE"))
-                        .font(FontId::new(10.5, FontFamily::Monospace))
-                        .color(TEXT_MUTED),
-                );
-                ui.label(
-                    RichText::new(format!(
-                        "{}/{} {}",
-                        installed_count,
-                        SUITE_APPS.len(),
-                        lang.pick("установлено", "installed")
-                    ))
-                    .font(FontId::new(11.5, FontFamily::Monospace))
-                    .color(TEXT_SECONDARY),
+                    RichText::new(status_str)
+                        .font(font_mono(10.5))
+                        .color(t.muted),
                 );
 
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
+                    ui.spacing_mut().item_spacing.x = 8.0;
 
-                    if small_btn(ui, lang.pick("Папка", "Folder"), false).clicked() {
-                        open_folder_in_explorer(&self.cfg.install_dir_path());
-                    }
                     if running_count > 0
-                        && small_btn(ui, lang.pick("Стоп все", "Stop All"), false).clicked()
+                        && subtle_link_btn(ui, t, lang.pick("Стоп все", "Stop all")).clicked()
                     {
                         self.stop_all_apps(ctx);
                     }
-                    if installed_count > 0
-                        && small_btn(ui, lang.pick("Запустить все", "Launch All"), false).clicked()
+
+                    if installed_count > running_count
+                        && subtle_link_btn(ui, t, lang.pick("Запустить все", "Start all")).clicked()
                     {
                         self.launch_all_minimized(ctx);
                     }
+
                     if !missing.is_empty() {
                         let lbl = match lang {
-                            Lang::Ru => format!("Установить все ({})", missing.len()),
-                            Lang::En => format!("Install All ({})", missing.len()),
+                            Lang::Ru => format!("Установить ({})", missing.len()),
+                            Lang::En => format!("Install ({})", missing.len()),
                         };
-                        if primary_pill_btn(ui, &lbl, 24.0).clicked() {
+                        if subtle_link_btn(ui, t, &lbl).clicked() {
                             for id in missing {
                                 self.enqueue_install_or_update(id, ctx);
                             }
@@ -940,676 +1179,858 @@ impl MonohubApp {
             });
         });
 
-        ui.add_space(12.0);
+        ui.painter().line_segment(
+            [
+                Pos2::new(strip_rect.left(), strip_rect.bottom()),
+                Pos2::new(strip_rect.right(), strip_rect.bottom()),
+            ],
+            Stroke::new(1.0_f32, t.border),
+        );
 
-        // Strictly top-aligned 2-column grid with uniform card heights
-        let cols = if ui.available_width() >= 640.0 { 2 } else { 1 };
-        for row in SUITE_APPS.chunks(cols) {
-            if cols == 2 {
-                ui.columns(2, |columns| {
-                    if let Some(left_spec) = row.first() {
-                        self.render_app_card(&mut columns[0], ctx, left_spec);
-                    }
-                    if let Some(right_spec) = row.get(1) {
-                        self.render_app_card(&mut columns[1], ctx, right_spec);
-                    }
-                });
-            } else if let Some(spec) = row.first() {
-                self.render_app_card(ui, ctx, spec);
+        // 7 flat rows
+        let mut action_toggle: Option<(&'static SuiteAppSpec, bool)> = None;
+        let mut action_install: Option<&'static str> = None;
+        let mut action_detail: Option<&'static str> = None;
+        let mut action_reveal: Option<&'static str> = None;
+
+        for (idx, spec) in SUITE_APPS.iter().enumerate() {
+            let st = match self.states.get(spec.id) {
+                Some(s) => s,
+                None => continue,
+            };
+
+            let installed = st.exe_path.is_some();
+            let actual_running = st.running.is_some();
+            let visual_running = st
+                .pending_toggle
+                .map(|(target, _)| target)
+                .unwrap_or(actual_running);
+            let ram_str = st
+                .running
+                .as_ref()
+                .map(|r| format!("{:.0} MB", r.ram_mb()))
+                .unwrap_or_else(|| "—".to_string());
+            let dl_pct = st.downloading.as_ref().map(|d| (d.fraction() * 100.0).round() as u32);
+            let has_update = self.is_update_available(spec);
+
+            let row_h = 53.0;
+            let (row_rect, row_resp) =
+                ui.allocate_exact_size(Vec2::new(ui.available_width(), row_h), Sense::click());
+
+            let pointer_in_row = ui.rect_contains_pointer(row_rect);
+
+            // Flat hover highlight (elevated only, no border glow)
+            if pointer_in_row {
+                ui.painter().rect_filled(row_rect, 0.0, t.elevated);
             }
-            ui.add_space(10.0);
+
+            // 1px divider below every row except the last
+            if idx + 1 < SUITE_APPS.len() {
+                ui.painter().line_segment(
+                    [
+                        Pos2::new(row_rect.left() + 12.0, row_rect.bottom()),
+                        Pos2::new(row_rect.right() - 12.0, row_rect.bottom()),
+                    ],
+                    Stroke::new(1.0_f32, t.border),
+                );
+            }
+
+            // Right-side fixed geometry:
+            // [··· 22px] [gap 6] [Action btn 62px] [gap 8] [RAM col 46px] [right pad 12]
+            let right_pad = 12.0;
+            let more_w = 22.0;
+            let btn_w = 60.0;
+            let ram_w = 46.0;
+
+            let more_rect = Rect::from_center_size(
+                Pos2::new(row_rect.right() - right_pad - more_w * 0.5, row_rect.center().y),
+                Vec2::new(more_w, 24.0),
+            );
+            let btn_rect = Rect::from_center_size(
+                Pos2::new(more_rect.left() - 6.0 - btn_w * 0.5, row_rect.center().y),
+                Vec2::new(btn_w, 24.0),
+            );
+            let ram_rect = Rect::from_min_max(
+                Pos2::new(btn_rect.left() - 8.0 - ram_w, row_rect.top()),
+                Pos2::new(btn_rect.left() - 8.0, row_rect.bottom()),
+            );
+
+            // Status dot (left)
+            let dot_center = Pos2::new(row_rect.left() + 17.0, row_rect.top() + 18.0);
+            if visual_running {
+                ui.painter().circle_filled(dot_center, 3.5, t.ok);
+            } else if installed {
+                ui.painter()
+                    .circle_stroke(dot_center, 3.0, Stroke::new(1.2_f32, t.border_strong));
+            } else {
+                ui.painter().circle_filled(dot_center, 2.5, t.border);
+            }
+
+            // Left text column (starts at fixed x=28 so all `.` align vertically!)
+            let text_left = row_rect.left() + 28.0;
+            let text_max_w = (ram_rect.left() - text_left - 6.0).max(60.0);
+
+            // Module short name (`.bar`, `.mix`, ...)
+            let name_col = if installed { t.text } else { t.muted };
+            let name_galley = ui.painter().layout_no_wrap(
+                spec.short_name.to_string(),
+                font_mono_medium(13.0),
+                name_col,
+            );
+            let name_pos = Pos2::new(text_left, row_rect.top() + 9.0);
+            let name_end_x = name_pos.x + name_galley.size().x;
+            ui.painter().galley(name_pos, name_galley, name_col);
+
+            // Subtle warn dot next to name if update is available
+            if has_update {
+                ui.painter().circle_filled(
+                    Pos2::new(name_end_x + 7.0, row_rect.top() + 18.0),
+                    2.5,
+                    t.warn,
+                );
+            }
+
+            // Short subtitle (1 line, clipped cleanly to text_max_w)
+            let sub_galley = ui.painter().layout(
+                spec.short_desc(lang).to_string(),
+                font_ui(11.0),
+                t.muted,
+                f32::INFINITY,
+            );
+            let sub_clip = Rect::from_min_size(
+                Pos2::new(text_left, row_rect.top() + 28.0),
+                Vec2::new(text_max_w, 16.0),
+            );
+            ui.painter()
+                .with_clip_rect(sub_clip)
+                .galley(sub_clip.min, sub_galley, t.muted);
+
+            // Fixed-width right-aligned RAM column
+            let ram_label = if let Some(pct) = dl_pct {
+                format!("{}%", pct)
+            } else {
+                ram_str
+            };
+            let ram_col = if actual_running || dl_pct.is_some() {
+                t.muted
+            } else {
+                t.border_strong
+            };
+            let ram_galley = ui
+                .painter()
+                .layout_no_wrap(ram_label, font_mono(11.0), ram_col);
+            let ram_pos = Pos2::new(
+                ram_rect.right() - ram_galley.size().x,
+                row_rect.center().y - ram_galley.size().y * 0.5,
+            );
+            ui.painter().galley(ram_pos, ram_galley, ram_col);
+
+            // Single primary action button (Start / Stop / Install)
+            let btn_id = ui.make_persistent_id(("mono_row_btn", spec.id));
+            let btn_resp = ui.interact(
+                btn_rect,
+                btn_id,
+                if dl_pct.is_some() {
+                    Sense::hover()
+                } else {
+                    Sense::click()
+                },
+            );
+            let btn_hovered = btn_resp.hovered() && dl_pct.is_none();
+
+            let (btn_text, btn_fill, btn_stroke, btn_txt_col) = if let Some(pct) = dl_pct {
+                (format!("{}%", pct), t.elevated, t.border, t.muted)
+            } else if !installed {
+                (
+                    lang.pick("Уст.", "Install").to_string(),
+                    t.accent,
+                    t.accent,
+                    t.accent_fg,
+                )
+            } else if visual_running {
+                (
+                    lang.pick("Стоп", "Stop").to_string(),
+                    if btn_hovered { t.surface } else { t.bg },
+                    if btn_hovered { t.danger } else { t.border_strong },
+                    if btn_hovered { t.danger } else { t.muted },
+                )
+            } else {
+                (
+                    lang.pick("Старт", "Start").to_string(),
+                    if btn_hovered { t.accent } else { t.surface },
+                    if btn_hovered { t.accent } else { t.border_strong },
+                    if btn_hovered { t.accent_fg } else { t.text },
+                )
+            };
+
+            ui.painter().rect(
+                btn_rect,
+                Rounding::same(t.radius_control),
+                btn_fill,
+                Stroke::new(1.0_f32, btn_stroke),
+            );
+            let bgal = ui
+                .painter()
+                .layout_no_wrap(btn_text, font_ui_semibold(11.0), btn_txt_col);
+            ui.painter().galley(
+                Pos2::new(
+                    btn_rect.center().x - bgal.size().x * 0.5,
+                    btn_rect.center().y - bgal.size().y * 0.5,
+                ),
+                bgal,
+                btn_txt_col,
+            );
+
+            if btn_resp.clicked() && dl_pct.is_none() {
+                if !installed {
+                    action_install = Some(spec.id);
+                } else {
+                    action_toggle = Some((spec, !visual_running));
+                }
+            } else if btn_hovered {
+                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+
+            // `···` button (always visible so Detail panel is easy to find)
+            let more_id = ui.make_persistent_id(("mono_row_more", spec.id));
+            let more_resp = ui.interact(more_rect, more_id, Sense::click());
+            if more_resp.hovered() {
+                ui.painter().rect_filled(
+                    more_rect,
+                    Rounding::same(t.radius_control),
+                    t.surface,
+                );
+                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            let dots_col = if more_resp.hovered() {
+                t.text
+            } else if has_update {
+                t.warn
+            } else {
+                t.muted
+            };
+            let c = more_rect.center();
+            for dx in [-4.5_f32, 0.0, 4.5] {
+                ui.painter()
+                    .circle_filled(Pos2::new(c.x + dx, c.y), 1.25, dots_col);
+            }
+            if more_resp.clicked() {
+                action_detail = Some(spec.id);
+            }
+
+            // Clicking the row opens/reveals the app itself; `···` opens its Detail panel
+            if row_resp.clicked() && !btn_resp.hovered() && !more_resp.hovered() {
+                if installed {
+                    action_reveal = Some(spec.id);
+                } else {
+                    action_detail = Some(spec.id);
+                }
+            }
+        }
+
+        if let Some((spec, turn_on)) = action_toggle {
+            self.toggle_app_running(spec, turn_on, ctx);
+        }
+        if let Some(id) = action_install {
+            self.enqueue_install_or_update(id, ctx);
+        }
+        if let Some(id) = action_detail {
+            self.confirm_delete = None;
+            self.view = View::Detail(id);
+        }
+        if let Some(id) = action_reveal {
+            self.open_or_reveal_app(id, ctx);
         }
     }
 
-    fn render_app_card(
+    // ─────────────────────────────────────────────────────────────────────────
+    // View::Detail(app_id) — version, status, RAM, hotkey, autostart, path/ext,
+    // Folder, Delete (with inline confirmation setting suppress_autohide)
+    // ─────────────────────────────────────────────────────────────────────────
+    fn render_detail_view(
         &mut self,
         ui: &mut egui::Ui,
         ctx: &egui::Context,
-        spec: &'static SuiteAppSpec,
+        t: ThemeTokens,
+        app_id: &'static str,
     ) {
+        let Some(spec) = find_spec(app_id) else {
+            self.view = View::List;
+            return;
+        };
         let lang = self.cfg.lang;
-        let update_avail = self.is_update_available(spec);
+        let has_update = self.is_update_available(spec);
+
+        let (
+            installed,
+            is_external,
+            exe_path,
+            extra_copies,
+            last_warning,
+            running,
+            autostart,
+            latest_tag,
+            dl_pct,
+        ) = {
+            let st = self.states.get(spec.id);
+            (
+                st.and_then(|s| s.exe_path.as_ref()).is_some(),
+                st.map(|s| s.is_external).unwrap_or(false),
+                st.and_then(|s| s.exe_path.clone()),
+                st.map(|s| s.extra_copies.clone()).unwrap_or_default(),
+                st.and_then(|s| s.last_warning.clone()),
+                st.and_then(|s| s.running.clone()),
+                st.map(|s| s.autostart).unwrap_or(false),
+                st.and_then(|s| s.release.as_ref().map(|r| r.tag_name.clone())),
+                st.and_then(|s| s.downloading.as_ref().map(|d| (d.fraction() * 100.0).round() as u32)),
+            )
+        };
         let installed_tag = self
             .cfg
             .apps
             .get(spec.id)
             .and_then(|r| r.installed_tag.clone());
 
-        let (
-            exe_path,
-            is_external,
-            running,
-            autostart,
-            release,
-            checking,
-            rel_err,
-            downloading,
-            pending_toggle,
-        ) = {
-            let st = self.states.get(spec.id).unwrap();
-            (
-                st.exe_path.clone(),
-                st.is_external,
-                st.running.clone(),
-                st.autostart,
-                st.release.clone(),
-                st.checking_release,
-                st.release_error.clone(),
-                st.downloading.clone(),
-                st.pending_toggle,
-            )
-        };
-        let queued = self.install_queue.contains(&spec.id);
-        let is_running = running.is_some();
-        let display_on = pending_toggle.map(|(v, _)| v).unwrap_or(is_running);
-        let is_installed = exe_path.is_some();
-
-        // Smooth hover interpolation using previous frame's card rect
-        let card_rect_id = egui::Id::new(("card_rect", spec.id));
-        let prev_rect: Option<Rect> = ctx.data(|d| d.get_temp(card_rect_id));
-        let is_hovered = prev_rect
-            .map(|r| ui.rect_contains_pointer(r))
-            .unwrap_or(false);
-        let hover_t = ctx.animate_bool_with_time(
-            egui::Id::new(("card_hover_anim", spec.id)),
-            is_hovered,
-            0.14,
-        );
-
-        let base_fill = if display_on {
-            Color32::from_rgb(17, 17, 20) // #111114
-        } else {
-            Color32::from_rgb(13, 13, 16) // #0D0D10
-        };
-        let base_border = if display_on {
-            Color32::from_rgb(39, 39, 42) // #27272A
-        } else {
-            Color32::from_rgb(26, 26, 32) // #1A1A20
-        };
-        let fill_col = lerp_color(base_fill, Color32::from_rgb(21, 21, 26), hover_t); // -> #15151A
-        let border_col = lerp_color(base_border, Color32::from_rgb(60, 60, 70), hover_t); // -> #3C3C46
-
-        let frame_resp = Frame::none()
-            .fill(fill_col)
-            .stroke(Stroke::new(1.0_f32, border_col))
-            .rounding(Rounding::same(12.0))
-            .inner_margin(Margin::symmetric(16.0, 14.0))
+        ui.add_space(10.0);
+        Frame::none()
+            .inner_margin(Margin::symmetric(14.0, 0.0))
             .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-
-                // ── 1. HEADER ROW ──
-                // Left: 6x6 status dot + App name + subtle version
-                // Right: refined 36x20 iOS toggle (no duplicate dot!)
+                // Title + description
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-
-                    let (dot_r, dot_resp) =
-                        ui.allocate_exact_size(Vec2::new(8.0, 18.0), Sense::hover());
-                    let c = dot_r.center();
-                    if is_running {
-                        ui.painter().circle_filled(
-                            c,
-                            5.2,
-                            Color32::from_rgba_unmultiplied(250, 250, 250, 26),
-                        );
-                        ui.painter().circle_filled(c, 3.0, TEXT_PRIMARY);
-                        dot_resp.on_hover_text(lang.pick("Работает", "Running"));
+                    let (dot_r, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                    if running.is_some() {
+                        ui.painter().circle_filled(dot_r.center(), 4.0, t.ok);
                     } else {
                         ui.painter()
-                            .circle_filled(c, 3.0, Color32::from_rgb(63, 63, 70)); // #3F3F46
-                        dot_resp.on_hover_text(if is_installed {
-                            lang.pick("Остановлено", "Stopped")
-                        } else {
-                            lang.pick("Не установлено", "Not installed")
-                        });
+                            .circle_stroke(dot_r.center(), 3.5, Stroke::new(1.3_f32, t.border_strong));
                     }
-
-                    let title_col = if display_on {
-                        TEXT_PRIMARY // #FAFAFA
-                    } else {
-                        TEXT_SECONDARY // #A1A1AA
-                    };
                     ui.label(
-                        RichText::new(spec.name)
-                            .font(FontId::new(15.5, FontFamily::Monospace))
-                            .strong()
-                            .color(title_col),
+                        RichText::new(spec.short_name)
+                            .font(font_mono_medium(16.0))
+                            .color(t.text),
                     );
-
-                    // Version immediately to the right of title (11px #52525B)
-                    let ver_text = if let Some(ref tag) = installed_tag {
-                        Some(tag.as_str())
-                    } else if let Some(ref rel) = release {
-                        Some(rel.tag_name.as_str())
-                    } else if checking {
-                        Some("...")
-                    } else {
-                        None
-                    };
-                    if let Some(vt) = ver_text {
-                        let ver_lbl = ui.label(
-                            RichText::new(vt)
-                                .font(FontId::new(11.0, FontFamily::Monospace))
-                                .color(Color32::from_rgb(82, 82, 91)), // #52525B
-                        );
-                        if let Some(ref err) = rel_err {
-                            ver_lbl.on_hover_text(err);
-                        }
+                    if is_external {
+                        kbd_chip(ui, t, "ext", t.muted);
                     }
+                });
+                ui.add_space(4.0);
+                ui.label(RichText::new(spec.desc(lang)).font(font_ui(12.0)).color(t.muted));
+                ui.add_space(12.0);
 
+                // Flat key-value list separated by 1px borders
+                detail_kv_row(
+                    ui,
+                    t,
+                    lang.pick("Статус", "Status"),
+                    if running.is_some() {
+                        lang.pick("Запущена", "Running")
+                    } else if installed {
+                        lang.pick("Остановлена", "Stopped")
+                    } else {
+                        lang.pick("Не установлена", "Not installed")
+                    },
+                    if running.is_some() { t.ok } else { t.muted },
+                );
+
+                let ver_text = match (&installed_tag, &latest_tag) {
+                    (Some(cur), Some(lat)) if has_update => format!("{} → {}", cur, lat),
+                    (Some(cur), _) => cur.clone(),
+                    (None, Some(lat)) if installed => format!("{} (ext)", lat),
+                    (None, Some(lat)) => lat.clone(),
+                    (None, None) => "—".to_string(),
+                };
+                detail_kv_row(
+                    ui,
+                    t,
+                    lang.pick("Версия", "Version"),
+                    &ver_text,
+                    if has_update { t.warn } else { t.text },
+                );
+
+                let ram_text = running
+                    .as_ref()
+                    .map(|r| format!("{:.1} MB", r.ram_mb()))
+                    .unwrap_or_else(|| "—".to_string());
+                detail_kv_row(ui, t, "RAM", &ram_text, t.text);
+
+                // Hotkey row
+                divider(ui, t);
+                ui.horizontal(|ui| {
+                    ui.set_min_height(32.0);
+                    ui.label(
+                        RichText::new(lang.pick("Хоткей", "Hotkey"))
+                            .font(font_ui(12.0))
+                            .color(t.muted),
+                    );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let sw_resp = ios_toggle(
-                            ui,
-                            egui::Id::new(("ios_sw", spec.id)),
-                            display_on,
-                            is_installed && downloading.is_none() && !queued,
-                        );
-                        if sw_resp.clicked() && is_installed && downloading.is_none() && !queued {
-                            self.toggle_app_running(spec, !display_on, ctx);
-                        }
+                        kbd_chip(ui, t, spec.hotkey_badge, t.text);
                     });
                 });
 
-                ui.add_space(6.0);
-
-                // ── 2. SINGLE-LINE DESCRIPTION (Inter 13px #A1A1AA, ellipsis truncate) ──
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(spec.desc(lang))
-                            .font(FontId::new(13.0, FontFamily::Proportional))
-                            .color(TEXT_SECONDARY),
-                    )
-                    .truncate(),
-                );
-
-                ui.add_space(10.0);
-
-                // ── 3. METADATA ROW (fixed 22px height; clean 8px gap, no bullets) ──
-                ui.allocate_ui_with_layout(
-                    Vec2::new(ui.available_width(), 22.0),
-                    Layout::left_to_right(Align::Center),
-                    |ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-
-                        if let Some(ref prog) = downloading {
-                            let frac = prog.fraction();
-                            let dl_mb = prog.downloaded.load(Ordering::Relaxed) as f32
-                                / (1024.0 * 1024.0);
-                            let tot_mb =
-                                prog.total.load(Ordering::Relaxed) as f32 / (1024.0 * 1024.0);
-
-                            let bar_w = (ui.available_width() - 125.0).max(80.0);
-                            let (bar_rect, _) =
-                                ui.allocate_exact_size(Vec2::new(bar_w, 5.0), Sense::hover());
-                            ui.painter()
-                                .rect_filled(bar_rect, Rounding::same(2.5), BAR_EMPTY);
-                            let fill_rect = Rect::from_min_size(
-                                bar_rect.min,
-                                Vec2::new((bar_rect.width() * frac).max(4.0), bar_rect.height()),
-                            );
-                            ui.painter()
-                                .rect_filled(fill_rect, Rounding::same(2.5), TEXT_PRIMARY);
-
-                            let status_txt = if tot_mb > 0.0 {
-                                format!("{:.1}/{:.1} MB", dl_mb, tot_mb)
-                            } else {
-                                format!("{:.1} MB...", dl_mb)
-                            };
-                            ui.label(
-                                RichText::new(status_txt)
-                                    .font(FontId::new(11.0, FontFamily::Monospace))
-                                    .color(TEXT_SECONDARY),
-                            );
-                        } else if queued {
-                            ui.label(
-                                RichText::new(lang.pick("В очереди...", "Queued..."))
-                                    .font(FontId::new(11.0, FontFamily::Monospace))
-                                    .color(TEXT_MUTED),
-                            );
-                        } else {
-                            // <kbd> hotkey badge
-                            let is_tray_only = spec.hotkey_badge == "Tray";
-                            kbd_badge(
-                                ui,
-                                spec.hotkey_badge,
-                                if is_tray_only {
-                                    Color32::from_rgb(113, 113, 122) // #71717A
-                                } else {
-                                    Color32::from_rgb(212, 212, 216) // #D4D4D8
-                                },
-                            );
-
-                            // Live RAM (11.5px #71717A) — hidden when stopped
-                            if let Some(ref run) = running {
-                                ui.label(
-                                    RichText::new(format!("{:.0} MB", run.ram_mb()))
-                                        .font(FontId::new(11.5, FontFamily::Monospace))
-                                        .color(Color32::from_rgb(113, 113, 122)),
-                                );
+                // Autostart toggle row (when installed)
+                if let Some(ref exe) = exe_path {
+                    divider(ui, t);
+                    ui.horizontal(|ui| {
+                        ui.set_min_height(34.0);
+                        ui.label(
+                            RichText::new(lang.pick("Автозапуск", "Autostart"))
+                                .font(font_ui(12.0))
+                                .color(t.muted),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if flat_toggle(ui, t, egui::Id::new(("detail_auto", spec.id)), autostart)
+                                .clicked()
+                            {
+                                let next = !autostart;
+                                match set_app_autostart(spec, exe, next) {
+                                    Ok(()) => {
+                                        if let Some(st) = self.states.get_mut(spec.id) {
+                                            st.autostart = next;
+                                        }
+                                        self.show_toast(if next {
+                                            lang.pick("Автозапуск включён", "Autostart enabled")
+                                        } else {
+                                            lang.pick("Автозапуск выключен", "Autostart disabled")
+                                        });
+                                    }
+                                    Err(e) => self.show_toast(e),
+                                }
                             }
+                        });
+                    });
 
-                            // Compact `ext` badge with full path tooltip when discovered outside monohub
-                            if is_installed && is_external {
-                                let ext_resp = ext_badge(ui);
-                                let tip = if let Some(ref p) = exe_path {
-                                    format!(
-                                        "{}\n{}",
-                                        lang.pick(
-                                            "Запущено из внешней папки (вне monohub)",
-                                            "Running from external folder (outside monohub)",
-                                        ),
-                                        p.display()
-                                    )
-                                } else {
-                                    lang.pick(
-                                        "Запущено из внешней папки (вне monohub)",
-                                        "Running from external folder (outside monohub)",
-                                    )
-                                    .to_string()
-                                };
-                                ext_resp.on_hover_text(tip);
-                            }
-                        }
-                    },
-                );
+                    // File path row
+                    divider(ui, t);
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(lang.pick("Путь к файлу", "Executable path"))
+                            .font(font_ui(11.0))
+                            .color(t.muted),
+                    );
+                    ui.add_space(2.0);
+                    ui.label(
+                        RichText::new(exe.to_string_lossy().to_string())
+                            .font(font_mono(10.5))
+                            .color(t.text),
+                    );
+                    ui.add_space(6.0);
+                }
 
-                // ── 4. FOOTER DIVIDER (1px #1C1C22, 10px above & below) ──
-                ui.add_space(10.0);
-                let (div_rect, _) =
-                    ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
-                ui.painter().line_segment(
-                    [div_rect.left_center(), div_rect.right_center()],
-                    Stroke::new(1.0_f32, Color32::from_rgb(28, 28, 34)), // #1C1C22
-                );
+                divider(ui, t);
                 ui.add_space(10.0);
 
-                // ── 5. FOOTER ACTIONS ROW ──
+                // Primary action row
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
 
-                    // Left: Primary action button (`Открыть` / `Open`, or `Установить` / `Install`)
-                    if is_installed {
-                        let open_resp =
-                            footer_primary_btn(ui, lang.pick("Открыть", "Open"), downloading.is_none());
-                        if open_resp.clicked() && downloading.is_none() {
-                            if let Some(ref exe) = exe_path {
-                                if let Err(e) = launch_app_with_opts(exe, false, false) {
-                                    self.show_toast(e);
-                                } else {
-                                    self.trigger_process_scan(ctx);
-                                }
-                            }
-                        }
-                    } else {
-                        let can_install = downloading.is_none() && !queued;
-                        let inst_lbl = if downloading.is_some() {
-                            lang.pick("Загрузка…", "Loading…")
-                        } else if queued {
-                            lang.pick("В очереди", "Queued")
-                        } else {
-                            lang.pick("Установить", "Install")
-                        };
-                        let inst_resp = footer_primary_btn(ui, inst_lbl, can_install);
-                        if inst_resp.clicked() && can_install {
+                    if let Some(pct) = dl_pct {
+                        ui.label(
+                            RichText::new(match lang {
+                                Lang::Ru => format!("Загрузка… {}%", pct),
+                                Lang::En => format!("Downloading… {}%", pct),
+                            })
+                            .font(font_mono(11.5))
+                            .color(t.muted),
+                        );
+                    } else if !installed {
+                        if accent_btn(ui, t, lang.pick("Установить", "Install")).clicked() {
                             self.enqueue_install_or_update(spec.id, ctx);
                         }
-                    }
-
-                    // Right: Secondary actions (`Авто`, conditional `↓`, GitHub vector icon)
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-
-                        // Far-right: 26x26 GitHub vector icon button
-                        if github_icon_btn(ui)
-                            .on_hover_text(lang.pick("Открыть на GitHub", "Open on GitHub"))
-                            .clicked()
-                        {
-                            let url = release
-                                .as_ref()
-                                .map(|r| r.html_url.clone())
-                                .unwrap_or_else(|| spec.repo_url());
-                            open_url(&url);
+                    } else {
+                        if accent_btn(ui, t, lang.pick("Открыть", "Open")).clicked() {
+                            self.open_or_reveal_app(spec.id, ctx);
+                        }
+                        if running.is_some() {
+                            if secondary_btn(ui, t, lang.pick("Стоп", "Stop")).clicked() {
+                                self.toggle_app_running(spec, false, ctx);
+                            }
+                        } else if secondary_btn(ui, t, lang.pick("Старт", "Start")).clicked() {
+                            self.toggle_app_running(spec, true, ctx);
                         }
 
-                        // Conditional `↓` button: ONLY when not installed OR update available (strictly hidden otherwise!)
-                        if (!is_installed || update_avail) && downloading.is_none() && !queued {
-                            let tip = if update_avail {
-                                let ver = release
-                                    .as_ref()
-                                    .map(|r| r.tag_name.as_str())
-                                    .unwrap_or("latest");
-                                match lang {
-                                    Lang::Ru => format!("Обновить до {}", ver),
-                                    Lang::En => format!("Update to {}", ver),
-                                }
-                            } else {
-                                lang.pick("Установить", "Install").to_string()
-                            };
-                            if download_icon_btn(ui, update_avail)
-                                .on_hover_text(tip)
+                        if has_update {
+                            let lbl = lang.pick("Обновить", "Update");
+                            let btn = egui::Button::new(
+                                RichText::new(lbl).font(font_ui_semibold(11.5)).color(t.warn),
+                            )
+                            .fill(t.elevated)
+                            .stroke(Stroke::new(1.0_f32, t.border_strong))
+                            .rounding(Rounding::same(t.radius_control))
+                            .min_size(Vec2::new(0.0, 28.0));
+                            if ui.add(btn).clicked() {
+                                self.enqueue_install_or_update(spec.id, ctx);
+                            }
+                        } else if is_external {
+                            let lbl = lang.pick("В mono.", "Move to managed");
+                            if secondary_btn(ui, t, lbl)
+                                .on_hover_text(lang.pick(
+                                    "Установить управляемую копию и удалить старую внешнюю",
+                                    "Install managed copy and remove the old external binary",
+                                ))
                                 .clicked()
                             {
                                 self.enqueue_install_or_update(spec.id, ctx);
                             }
                         }
+                    }
+                });
 
-                        // `Авто` / `Auto` subtle toggle pill (when installed)
-                        if is_installed && downloading.is_none() {
-                            let auto_resp =
-                                auto_toggle_btn(ui, lang.pick("Авто", "Auto"), autostart)
-                                    .on_hover_text(lang.pick(
-                                        "Автозапуск с Windows (--minimized)",
-                                        "Start with Windows (--minimized)",
-                                    ));
-                            if auto_resp.clicked() {
-                                if let Some(ref exe) = exe_path {
-                                    let next = !autostart;
-                                    match set_app_autostart(spec, exe, next) {
-                                        Ok(()) => {
-                                            if let Some(st) = self.states.get_mut(spec.id) {
-                                                st.autostart = next;
-                                            }
-                                            self.show_toast(if next {
-                                                match lang {
-                                                    Lang::Ru => {
-                                                        format!("Автозапуск {} включён", spec.name)
-                                                    }
-                                                    Lang::En => {
-                                                        format!("{} autostart enabled", spec.name)
-                                                    }
-                                                }
-                                            } else {
-                                                match lang {
-                                                    Lang::Ru => {
-                                                        format!(
-                                                            "Автозапуск {} выключен",
-                                                            spec.name
-                                                        )
-                                                    }
-                                                    Lang::En => {
-                                                        format!("{} autostart disabled", spec.name)
-                                                    }
-                                                }
-                                            });
-                                        }
-                                        Err(e) => self.show_toast(e),
+                ui.add_space(8.0);
+
+                // Secondary utility row: Folder, GitHub, Delete
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+
+                    if let Some(ref exe) = exe_path {
+                        if secondary_btn(ui, t, lang.pick("Папка", "Folder")).clicked() {
+                            let folder = exe
+                                .parent()
+                                .map(|p| p.to_path_buf())
+                                .unwrap_or_else(|| self.cfg.install_dir_path());
+                            open_folder_in_explorer(&folder);
+                        }
+                    }
+
+                    if secondary_btn(ui, t, "GitHub ↗").clicked() {
+                        open_url(&spec.repo_url());
+                    }
+
+                    if installed {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let del_btn = egui::Button::new(
+                                RichText::new(lang.pick("Удалить", "Delete"))
+                                    .font(font_ui(11.5))
+                                    .color(t.danger),
+                            )
+                            .fill(Color32::TRANSPARENT)
+                            .stroke(Stroke::new(1.0_f32, t.border))
+                            .rounding(Rounding::same(t.radius_control))
+                            .min_size(Vec2::new(0.0, 28.0));
+                            if ui.add(del_btn).clicked() {
+                                self.confirm_delete = Some(spec.id);
+                            }
+                        });
+                    }
+                });
+
+                // Unobtrusive warning block (dev-build kept / locked old copy queued / error)
+                if let Some(ref warn_msg) = last_warning {
+                    ui.add_space(8.0);
+                    Frame::none()
+                        .fill(t.surface)
+                        .stroke(Stroke::new(1.0_f32, t.warn))
+                        .rounding(Rounding::same(t.radius_card))
+                        .inner_margin(Margin::symmetric(10.0, 7.0))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(
+                                RichText::new(warn_msg)
+                                    .font(font_ui(11.0))
+                                    .color(t.warn),
+                            );
+                        });
+                }
+
+                // Unobtrusive notice when additional untracked copies of the same binary exist on disk
+                if !extra_copies.is_empty() {
+                    ui.add_space(8.0);
+                    Frame::none()
+                        .fill(t.surface)
+                        .stroke(Stroke::new(1.0_f32, t.border_strong))
+                        .rounding(Rounding::same(t.radius_card))
+                        .inner_margin(Margin::symmetric(10.0, 7.0))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(
+                                RichText::new(lang.pick(
+                                    "На диске найдены лишние копии (не удалены автоматически):",
+                                    "Extra copies found on disk (not removed automatically):",
+                                ))
+                                .font(font_ui(11.0))
+                                .color(t.muted),
+                            );
+                            ui.add_space(3.0);
+                            for extra in &extra_copies {
+                                ui.label(
+                                    RichText::new(extra.to_string_lossy().to_string())
+                                        .font(font_mono(10.0))
+                                        .color(t.text),
+                                );
+                            }
+                        });
+                }
+
+                // Inline delete confirmation (sets suppress_autohide = true while open)
+                if self.confirm_delete == Some(spec.id) {
+                    ui.add_space(10.0);
+                    Frame::none()
+                        .fill(t.surface)
+                        .stroke(Stroke::new(1.0_f32, t.danger))
+                        .rounding(Rounding::same(t.radius_card))
+                        .inner_margin(Margin::symmetric(10.0, 8.0))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(
+                                RichText::new(match lang {
+                                    Lang::Ru => {
+                                        format!("Удалить {}? Конфиги сохранятся.", spec.exe_name)
                                     }
+                                    Lang::En => {
+                                        format!("Delete {}? Configs will be kept.", spec.exe_name)
+                                    }
+                                })
+                                .font(font_ui(11.5))
+                                .color(t.text),
+                            );
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                let confirm = egui::Button::new(
+                                    RichText::new(lang.pick("Да, удалить", "Yes, delete"))
+                                        .font(font_ui_semibold(11.5))
+                                        .color(contrast_fg(t.danger)),
+                                )
+                                .fill(t.danger)
+                                .stroke(Stroke::NONE)
+                                .rounding(Rounding::same(t.radius_control))
+                                .min_size(Vec2::new(0.0, 26.0));
+                                if ui.add(confirm).clicked() {
+                                    self.uninstall_app(spec, ctx);
                                 }
+                                if secondary_btn(ui, t, lang.pick("Отмена", "Cancel")).clicked() {
+                                    self.confirm_delete = None;
+                                }
+                            });
+                        });
+                }
+            });
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // View::Hotkeys — flat list aligned with monospace short names + `<kbd>`
+    // ─────────────────────────────────────────────────────────────────────────
+    fn render_hotkeys_view(&self, ui: &mut egui::Ui, t: ThemeTokens) {
+        let lang = self.cfg.lang;
+        Frame::none()
+            .inner_margin(Margin::symmetric(14.0, 8.0))
+            .show(ui, |ui| {
+                for (idx, hk) in SUITE_HOTKEYS.iter().enumerate() {
+                    if idx > 0 {
+                        divider(ui, t);
+                    }
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.label(
+                                RichText::new(hk.short_name)
+                                    .font(font_mono_medium(12.0))
+                                    .color(t.text),
+                            );
+                            ui.label(
+                                RichText::new(lang.pick(hk.desc_ru, hk.desc_en))
+                                    .font(font_ui(11.0))
+                                    .color(t.muted),
+                            );
+                        });
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            kbd_chip(ui, t, hk.shortcut, t.text);
+                        });
+                    });
+                    ui.add_space(6.0);
+                }
+            });
+    }
+
+    // ─────────────────────────────────────────────────────────────────────────
+    // View::Settings — Dark/Light only, RU/EN, tray/autostart, install dir, updater
+    // ─────────────────────────────────────────────────────────────────────────
+    fn render_settings_view(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, t: ThemeTokens) {
+        let lang = self.cfg.lang;
+
+        Frame::none()
+            .inner_margin(Margin::symmetric(14.0, 8.0))
+            .show(ui, |ui| {
+                // Theme: Dark / Light segmented control (only Dark/Light per spec)
+                ui.horizontal(|ui| {
+                    ui.set_min_height(36.0);
+                    ui.label(
+                        RichText::new(lang.pick("Тема", "Theme"))
+                            .font(font_ui(12.5))
+                            .color(t.text),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let is_dark = self.theme.config.mode.is_dark();
+                        if seg_btn(ui, t, lang.pick("Светлая", "Light"), !is_dark).clicked() {
+                            self.theme.set_mode(ctx, self.hwnd, ThemeMode::Light);
+                        }
+                        if seg_btn(ui, t, lang.pick("Тёмная", "Dark"), is_dark).clicked() {
+                            self.theme.set_mode(ctx, self.hwnd, ThemeMode::Dark);
+                        }
+                    });
+                });
+
+                divider(ui, t);
+
+                // Language: RU / EN
+                ui.horizontal(|ui| {
+                    ui.set_min_height(36.0);
+                    ui.label(
+                        RichText::new(lang.pick("Язык", "Language"))
+                            .font(font_ui(12.5))
+                            .color(t.text),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if seg_btn(ui, t, "EN", lang == Lang::En).clicked() && lang != Lang::En {
+                            self.cfg.lang = Lang::En;
+                            self.cfg.save();
+                            if let Some(ref tray) = self.tray {
+                                tray.set_lang(Lang::En);
+                            }
+                        }
+                        if seg_btn(ui, t, "RU", lang == Lang::Ru).clicked() && lang != Lang::Ru {
+                            self.cfg.lang = Lang::Ru;
+                            self.cfg.save();
+                            if let Some(ref tray) = self.tray {
+                                tray.set_lang(Lang::Ru);
                             }
                         }
                     });
                 });
-            });
 
-        // Store rect for next frame hover detection & paint subtle 1px top Monochrome Glass sheen when active
-        let rect = frame_resp.response.rect;
-        ctx.data_mut(|d| d.insert_temp(card_rect_id, rect));
-        if display_on {
-            let y = rect.top() + 1.0;
-            ui.painter().line_segment(
-                [Pos2::new(rect.left() + 12.0, y), Pos2::new(rect.right() - 12.0, y)],
-                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 15)),
-            );
-        }
-    }
+                divider(ui, t);
 
-    fn render_hotkeys_tab(&self, ui: &mut egui::Ui) {
-        let lang = self.cfg.lang;
-        mono_card(ui, |ui| {
-            ui.label(
-                RichText::new(lang.pick("ГЛОБАЛЬНЫЕ ХОТКЕИ ЛИНЕЙКИ", "SUITE GLOBAL HOTKEYS"))
-                    .font(FontId::new(11.0, FontFamily::Monospace))
-                    .color(TEXT_MUTED),
-            );
-            ui.add_space(10.0);
-
-            for (i, hk) in SUITE_HOTKEYS.iter().enumerate() {
-                if i > 0 {
-                    ui.add_space(4.0);
-                }
-                let running = self
-                    .states
-                    .get(hk.app_id)
-                    .map(|s| s.running.is_some())
-                    .unwrap_or(false);
-
-                Frame::none()
-                    .fill(BG_SURFACE)
-                    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-                    .rounding(Rounding::same(8.0))
-                    .inner_margin(Margin::symmetric(12.0, 9.0))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 10.0;
-
-                            let (dot, _) =
-                                ui.allocate_exact_size(Vec2::new(7.0, 7.0), Sense::hover());
-                            ui.painter().circle_filled(
-                                dot.center(),
-                                3.0,
-                                if running { TEXT_PRIMARY } else { TEXT_MUTED },
-                            );
-
-                            ui.add_sized(
-                                Vec2::new(150.0, 20.0),
-                                egui::Label::new(
-                                    RichText::new(hk.shortcut)
-                                        .font(FontId::new(12.0, FontFamily::Monospace))
-                                        .strong()
-                                        .color(TEXT_PRIMARY),
-                                ),
-                            );
-
-                            mini_tag(ui, hk.app_id);
-
-                            ui.label(
-                                RichText::new(lang.pick(hk.desc_ru, hk.desc_en))
-                                    .font(FontId::new(12.0, FontFamily::Proportional))
-                                    .color(TEXT_SECONDARY),
-                            );
-                        });
-                    });
-            }
-        });
-    }
-
-    fn render_settings_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let lang = self.cfg.lang;
-
-        mono_card(ui, |ui| {
-            ui.label(
-                RichText::new(lang.pick("ПАПКА УСТАНОВКИ УТИЛИТ", "INSTALL DIRECTORY"))
-                    .font(FontId::new(11.0, FontFamily::Monospace))
-                    .color(TEXT_MUTED),
-            );
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.install_dir_buf)
-                        .font(FontId::new(12.0, FontFamily::Monospace))
-                        .desired_width((ui.available_width() - 220.0).max(200.0)),
-                );
-                if primary_pill_btn(ui, lang.pick("Сохранить", "Save"), 24.0).clicked() {
-                    let clean = self.install_dir_buf.trim().to_string();
-                    self.cfg.install_dir = if clean.is_empty() {
-                        default_install_dir().to_string_lossy().to_string()
-                    } else {
-                        clean
-                    };
-                    self.install_dir_buf = self.cfg.install_dir.clone();
-                    self.cfg.save();
-                    self.recompute_discovery();
-                    self.show_toast(lang.pick("Папка сохранена", "Install folder saved"));
-                }
-                if small_btn(ui, lang.pick("Сброс", "Reset"), false).clicked() {
-                    self.cfg.install_dir = default_install_dir().to_string_lossy().to_string();
-                    self.install_dir_buf = self.cfg.install_dir.clone();
-                    self.cfg.save();
-                    self.recompute_discovery();
-                }
-                if small_btn(ui, lang.pick("Открыть", "Open"), false).clicked() {
-                    open_folder_in_explorer(&self.cfg.install_dir_path());
-                }
-            });
-        });
-
-        ui.add_space(10.0);
-
-        mono_card(ui, |ui| {
-            ui.label(
-                RichText::new(lang.pick("ТРЕЙ И СИСТЕМА", "TRAY & SYSTEM"))
-                    .font(FontId::new(11.0, FontFamily::Monospace))
-                    .color(TEXT_MUTED),
-            );
-            ui.add_space(10.0);
-
-            setting_ios_row(
-                ui,
-                "set_hide_trays",
-                lang.pick(
-                    "Скрывать иконки утилит mono в трее (оставлять только monohub)",
-                    "Hide individual mono tray icons (keep only monohub in tray)",
-                ),
-                self.cfg.hide_child_trays,
-                |next| {
-                    self.cfg.hide_child_trays = next;
+                // Hide child trays
+                let hide_trays = self.cfg.hide_child_trays;
+                if toggle_setting_row(
+                    ui,
+                    t,
+                    "set_hide_trays",
+                    lang.pick("Единая иконка в трее", "Single tray icon"),
+                    hide_trays,
+                ) {
+                    self.cfg.hide_child_trays = !hide_trays;
                     self.cfg.save();
                     self.sync_tray_suppressor();
-                    self.show_toast(if next {
-                        lang.pick(
-                            "Иконки утилит скроются (в трее только monohub)",
-                            "Child tray icons hidden (monohub only)",
-                        )
-                    } else {
-                        lang.pick(
-                            "Иконки утилит возвращены в трей",
-                            "Individual tray icons restored",
-                        )
-                    });
-                },
-            );
+                }
 
-            ui.add_space(8.0);
-            setting_ios_row(
-                ui,
-                "set_self_auto",
-                lang.pick(
-                    "Запускать monohub вместе с Windows (в трей)",
-                    "Launch monohub with Windows (minimized to tray)",
-                ),
-                self.self_autostart,
-                |next| match set_autostart(SELF_AUTOSTART_KEY, next) {
-                    Ok(()) => {
-                        self.self_autostart = next;
-                        self.show_toast(if next {
-                            lang.pick("Автозапуск monohub включён", "monohub autostart enabled")
-                        } else {
-                            lang.pick("Автозапуск monohub выключен", "monohub autostart disabled")
-                        });
+                divider(ui, t);
+
+                // Self autostart
+                let self_auto = self.self_autostart;
+                if toggle_setting_row(
+                    ui,
+                    t,
+                    "set_self_auto",
+                    lang.pick("Запускать mono. с Windows", "Launch mono. at startup"),
+                    self_auto,
+                ) {
+                    let next = !self_auto;
+                    match set_autostart(SELF_AUTOSTART_KEY, next) {
+                        Ok(()) => self.self_autostart = next,
+                        Err(e) => self.show_toast(e),
                     }
-                    Err(e) => self.show_toast(e),
-                },
-            );
+                }
 
-            ui.add_space(8.0);
-            setting_ios_row(
-                ui,
-                "set_close_tray",
-                lang.pick(
-                    "Сворачивать в трей по кнопке «×»",
-                    "Minimize to tray on close button (×)",
-                ),
-                self.cfg.close_to_tray,
-                |next| {
-                    self.cfg.close_to_tray = next;
+                divider(ui, t);
+
+                // Check updates automatically
+                let check_upd = self.cfg.check_updates;
+                if toggle_setting_row(
+                    ui,
+                    t,
+                    "set_check_upd",
+                    lang.pick("Проверять обновления", "Check updates automatically"),
+                    check_upd,
+                ) {
+                    self.cfg.check_updates = !check_upd;
                     self.cfg.save();
-                },
-            );
+                }
 
-            ui.add_space(8.0);
-            setting_ios_row(
-                ui,
-                "set_check_upd",
-                lang.pick(
-                    "Проверять релизы GitHub при запуске",
-                    "Check GitHub Releases on launch",
-                ),
-                self.cfg.check_updates,
-                |next| {
-                    self.cfg.check_updates = next;
-                    self.cfg.save();
-                },
-            );
-        });
+                divider(ui, t);
+                ui.add_space(8.0);
 
-        ui.add_space(10.0);
-
-        mono_card(ui, |ui| {
-            update_settings_row(ui, &self.updater, lang == Lang::Ru);
-            ui.add_space(10.0);
-            let (sep, _) =
-                ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
-            ui.painter()
-                .rect_filled(sep, 0.0, Color32::from_rgb(0x1C, 0x1C, 0x22));
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.label(
-                        RichText::new(format!("monohub v{}", env!("CARGO_PKG_VERSION")))
-                            .font(FontId::new(13.5, FontFamily::Monospace))
-                            .strong()
-                            .color(TEXT_PRIMARY),
-                    );
-                    ui.label(
-                        RichText::new(lang.pick(
-                            "Единый центр установки, запуска и обновлений линейки mono",
-                            "Unified installer, launcher & updater for the mono Windows suite",
-                        ))
-                        .font(FontId::new(12.0, FontFamily::Proportional))
-                        .color(TEXT_SECONDARY),
-                    );
-                });
-
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                // Install folder
+                ui.label(
+                    RichText::new(lang.pick("Папка утилит", "Install folder"))
+                        .font(font_ui(12.0))
+                        .color(t.muted),
+                );
+                ui.add_space(4.0);
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.install_dir_buf)
+                        .font(font_mono(11.0))
+                        .desired_width(ui.available_width()),
+                );
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    if small_btn(ui, "mono suite →", false).clicked() {
-                        open_url(SUITE_LANDING_URL);
+                    if secondary_btn(ui, t, lang.pick("Применить", "Apply")).clicked() {
+                        let trimmed = self.install_dir_buf.trim();
+                        if !trimmed.is_empty() {
+                            self.cfg.install_dir = trimmed.to_string();
+                            self.cfg.save();
+                            self.recompute_discovery();
+                            self.show_toast(lang.pick("Папка обновлена", "Folder updated"));
+                        }
                     }
-                    if small_btn(
-                        ui,
-                        lang.pick("Обновить список утилит", "Refresh suite releases"),
-                        false,
-                    )
-                    .clicked()
-                    {
-                        self.refresh_all_releases(ctx);
+                    if secondary_btn(ui, t, lang.pick("Открыть", "Open")).clicked() {
+                        open_folder_in_explorer(&self.cfg.install_dir_path());
+                    }
+                    if secondary_btn(ui, t, lang.pick("Сброс", "Reset")).clicked() {
+                        let def = default_install_dir().to_string_lossy().to_string();
+                        self.install_dir_buf = def.clone();
+                        self.cfg.install_dir = def;
+                        self.cfg.save();
+                        self.recompute_discovery();
                     }
                 });
+
+                ui.add_space(8.0);
+                divider(ui, t);
+                ui.add_space(8.0);
+
+                // Self-updater settings row
+                update_settings_row(ui, &self.updater, lang == Lang::Ru);
+
+                ui.add_space(8.0);
+                divider(ui, t);
+                ui.add_space(8.0);
+
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("mono. v{}", env!("CARGO_PKG_VERSION")))
+                            .font(font_mono(11.0))
+                            .color(t.muted),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if subtle_link_btn(ui, t, "Website ↗").clicked() {
+                            open_url(SUITE_LANDING_URL);
+                        }
+                    });
+                });
+                ui.add_space(6.0);
             });
-        });
     }
 }
 
 impl eframe::App for MonohubApp {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        clear_color()
+        self.theme.tokens.clear_color()
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if self.hide_after_first_frame {
-            self.hide_after_first_frame = false;
-            self.hide_to_tray();
-            return;
-        }
-
-        if self.pending_reveal {
-            self.pending_reveal = false;
-            self.reveal_window();
+        // First-frame zero-flash initialization
+        if !self.initialized_first_frame {
+            self.initialized_first_frame = true;
+            if self.start_minimized {
+                self.hide_popover(ctx, false);
+                return;
+            } else {
+                self.show_popover(ctx);
+            }
         }
 
         if self.show_requested.swap(false, Ordering::SeqCst) {
-            self.reveal_window();
+            self.show_popover(ctx);
         }
 
         self.handle_tray_actions(ctx);
@@ -1620,50 +2041,77 @@ impl eframe::App for MonohubApp {
             && self.cfg.close_to_tray
         {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            self.hide_to_tray();
+            self.hide_popover(ctx, false);
             return;
         }
 
+        // Hidden state: 0% CPU — pause RAM polling & do not schedule repaints.
         if !self.visible.load(Ordering::Relaxed) {
             return;
         }
 
-        if self.last_proc_scan.elapsed() >= Duration::from_secs(2) {
-            self.trigger_process_scan(ctx);
+        // Sync shared theme.json if modified externally
+        self.theme.poll(ctx, self.hwnd);
+        let t = self.theme.tokens;
+
+        // Reinforce foreground focus right after `Visible(true)` takes effect in winit
+        if self.pending_focus_frames > 0 {
+            self.pending_focus_frames -= 1;
+            if !ctx.input(|i| i.viewport().focused).unwrap_or(false) {
+                prepare_foreground_focus(self.hwnd);
+                ctx.send_viewport_cmd(ViewportCommand::Focus);
+            }
         }
 
-        handle_frameless_resize(ctx);
+        // Auto-hide on focus loss (unless pinned / modal / confirm / dialog active)
+        let focused = ctx.input(|i| i.viewport().focused).unwrap_or(true);
+        let past_grace = self
+            .shown_at
+            .map(|s| s.elapsed() >= Duration::from_millis(SHOW_FOCUS_GRACE_MS))
+            .unwrap_or(true);
+        if !focused && past_grace && !self.suppress_autohide() {
+            self.hide_popover(ctx, true);
+            return;
+        }
 
+        // Escape key: close modal -> cancel confirm -> back to List -> hide popover
         if !ctx.wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             if self.updater.snapshot().modal_open {
                 self.updater.close_modal();
+            } else if self.confirm_delete.is_some() {
+                self.confirm_delete = None;
+            } else if self.view != View::List {
+                self.view = View::List;
             } else {
-                self.hide_to_tray();
+                self.hide_popover(ctx, false);
                 return;
             }
         }
 
-        self.render_top_bar(ctx);
+        // RAM & process polling only while popover is open
+        if self.last_proc_scan.elapsed() >= Duration::from_secs(2) {
+            self.trigger_process_scan(ctx);
+        }
+
+        self.render_header(ctx, t);
+        self.render_footer(ctx, t);
 
         egui::CentralPanel::default()
-            .frame(
-                Frame::none()
-                    .fill(BG_CANVAS)
-                    .inner_margin(Margin::symmetric(16.0, 12.0)),
-            )
+            .frame(Frame::none().fill(t.bg).inner_margin(Margin::ZERO))
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
-                    .show(ui, |ui| match self.tab {
-                        Tab::Apps => self.render_apps_tab(ui, ctx),
-                        Tab::Hotkeys => self.render_hotkeys_tab(ui),
-                        Tab::Settings => self.render_settings_tab(ui, ctx),
+                    .show(ui, |ui| match self.view {
+                        View::List => self.render_list_view(ui, ctx, t),
+                        View::Settings => self.render_settings_view(ui, ctx, t),
+                        View::Hotkeys => self.render_hotkeys_view(ui, t),
+                        View::Detail(id) => self.render_detail_view(ui, ctx, t, id),
                     });
             });
 
         if let Some((ref msg, until)) = self.toast {
             if Instant::now() < until {
-                toast_overlay(ctx, "monohub_toast", msg);
+                toast_overlay(ctx, "mono_popover_toast", msg);
             } else {
                 self.toast = None;
             }
@@ -1673,7 +2121,7 @@ impl eframe::App for MonohubApp {
         update_modal_overlay(
             ctx,
             &self.updater,
-            "monohub",
+            "mono.",
             self.cfg.lang == Lang::Ru,
             || {
                 should_exit_for_update = true;
@@ -1707,261 +2155,220 @@ impl eframe::App for MonohubApp {
     }
 }
 
-/// Refined 36x20 monochrome iOS-style pill toggle switch.
-/// ON: track `#E4E4E7`, thumb `#09090B`. OFF: track `#222228`, thumb `#71717A`.
-fn ios_toggle(ui: &mut egui::Ui, id: egui::Id, on: bool, enabled: bool) -> egui::Response {
-    let desired_size = Vec2::new(36.0, 20.0);
-    let sense = if enabled { Sense::click() } else { Sense::hover() };
-    let (rect, resp) = ui.allocate_exact_size(desired_size, sense);
-    let how_on = ui.ctx().animate_bool_with_time(id, on && enabled, 0.16);
+// ─────────────────────────────────────────────────────────────────────────────
+// Neutral Studio minimal UI primitives (zero hardcoded colors)
+// ─────────────────────────────────────────────────────────────────────────────
 
-    if ui.is_rect_visible(rect) {
-        let radius = 10.0;
-        let off_track = if !enabled {
-            Color32::from_rgb(24, 24, 28)
-        } else if resp.hovered() {
-            Color32::from_rgb(44, 44, 52)
-        } else {
-            Color32::from_rgb(34, 34, 40) // #222228
-        };
-        let on_track = Color32::from_rgb(228, 228, 231); // #E4E4E7
-        let track_col = lerp_color(off_track, on_track, how_on);
-
-        ui.painter().rect_filled(rect, Rounding::same(radius), track_col);
-
-        let pad = 2.5;
-        let thumb_r = radius - pad;
-        let cx = egui::lerp((rect.left() + radius)..=(rect.right() - radius), how_on);
-        let off_thumb = if enabled {
-            Color32::from_rgb(113, 113, 122) // #71717A
-        } else {
-            Color32::from_rgb(63, 63, 70)
-        };
-        let thumb_col = lerp_color(off_thumb, BG_CANVAS, how_on); // -> #09090B
-        ui.painter()
-            .circle_filled(Pos2::new(cx, rect.center().y), thumb_r, thumb_col);
-    }
-
-    if enabled {
-        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-    } else {
-        resp
-    }
+enum HeaderIcon {
+    Hotkeys,
+    Settings,
+    Pin,
 }
 
-/// Compact `<kbd>` hotkey pill (`#18181B`, border `1px #27272A`, rounding `5px`, padding `6x2`).
-fn kbd_badge(ui: &mut egui::Ui, text: &str, text_col: Color32) {
+fn draw_brand_mark(ui: &mut egui::Ui, t: ThemeTokens) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+    let p = ui.painter();
+    let sq = Rect::from_min_size(Pos2::new(rect.left() + 1.5, rect.top() + 1.5), Vec2::splat(8.5));
+    p.rect_stroke(sq, Rounding::same(2.0), Stroke::new(1.3_f32, t.muted));
+    let dot = Rect::from_min_size(Pos2::new(rect.left() + 10.5, rect.top() + 10.5), Vec2::splat(4.0));
+    p.rect_filled(dot, Rounding::same(1.0), t.text);
+}
+
+fn header_icon_btn(
+    ui: &mut egui::Ui,
+    t: ThemeTokens,
+    icon: HeaderIcon,
+    active: bool,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let hovered = resp.hovered();
+        if active || hovered {
+            let fill = if active { t.elevated } else { t.bg };
+            let stroke = if active {
+                Stroke::new(1.0_f32, t.border_strong)
+            } else {
+                Stroke::NONE
+            };
+            ui.painter()
+                .rect(rect, Rounding::same(t.radius_control), fill, stroke);
+        }
+        let col = if active || hovered { t.text } else { t.muted };
+        let c = rect.center();
+        let st = Stroke::new(1.3_f32, col);
+        let p = ui.painter();
+        match icon {
+            HeaderIcon::Hotkeys => {
+                // Minimal keyboard outline + 3 key ticks
+                let kb = Rect::from_center_size(c, Vec2::new(13.0, 9.0));
+                p.rect_stroke(kb, Rounding::same(2.0), st);
+                for dx in [-3.5_f32, 0.0, 3.5] {
+                    p.line_segment(
+                        [Pos2::new(c.x + dx - 0.8, c.y - 1.2), Pos2::new(c.x + dx + 0.8, c.y - 1.2)],
+                        st,
+                    );
+                }
+                p.line_segment(
+                    [Pos2::new(c.x - 3.0, c.y + 1.6), Pos2::new(c.x + 3.0, c.y + 1.6)],
+                    st,
+                );
+            }
+            HeaderIcon::Settings => {
+                // Minimal 2-slider settings glyph
+                p.line_segment([Pos2::new(c.x - 6.0, c.y - 3.0), Pos2::new(c.x + 6.0, c.y - 3.0)], st);
+                p.circle_filled(Pos2::new(c.x - 2.0, c.y - 3.0), 2.0, col);
+                p.line_segment([Pos2::new(c.x - 6.0, c.y + 3.0), Pos2::new(c.x + 6.0, c.y + 3.0)], st);
+                p.circle_filled(Pos2::new(c.x + 2.5, c.y + 3.0), 2.0, col);
+            }
+            HeaderIcon::Pin => {
+                // Minimal thumbtack glyph
+                p.line_segment([Pos2::new(c.x - 3.0, c.y - 5.0), Pos2::new(c.x + 3.0, c.y - 5.0)], st);
+                p.line_segment([Pos2::new(c.x - 2.2, c.y - 5.0), Pos2::new(c.x - 2.2, c.y - 0.5)], st);
+                p.line_segment([Pos2::new(c.x + 2.2, c.y - 5.0), Pos2::new(c.x + 2.2, c.y - 0.5)], st);
+                p.line_segment([Pos2::new(c.x - 4.5, c.y - 0.5), Pos2::new(c.x + 4.5, c.y - 0.5)], st);
+                p.line_segment([Pos2::new(c.x, c.y - 0.5), Pos2::new(c.x, c.y + 5.5)], st);
+            }
+        }
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn back_btn(ui: &mut egui::Ui, t: ThemeTokens, label: &str) -> egui::Response {
+    let btn = egui::Button::new(RichText::new(label).font(font_ui_semibold(12.0)).color(t.text))
+        .fill(Color32::TRANSPARENT)
+        .stroke(Stroke::NONE)
+        .rounding(Rounding::same(t.radius_control))
+        .min_size(Vec2::new(0.0, 24.0));
+    ui.add(btn).on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn subtle_link_btn(ui: &mut egui::Ui, t: ThemeTokens, label: &str) -> egui::Response {
+    let font = font_ui(11.0);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), font, Color32::PLACEHOLDER);
+    let (rect, resp) =
+        ui.allocate_exact_size(Vec2::new(galley.size().x + 4.0, 20.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let col = if resp.hovered() { t.text } else { t.muted };
+        ui.painter().galley(
+            Pos2::new(rect.left() + 2.0, rect.center().y - galley.size().y * 0.5),
+            galley,
+            col,
+        );
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn kbd_chip(ui: &mut egui::Ui, t: ThemeTokens, text: &str, text_col: Color32) {
     Frame::none()
-        .fill(Color32::from_rgb(24, 24, 27)) // #18181B
-        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(39, 39, 42))) // #27272A
-        .rounding(Rounding::same(5.0))
+        .fill(t.elevated)
+        .stroke(Stroke::new(1.0_f32, t.border))
+        .rounding(Rounding::same(t.radius_kbd))
         .inner_margin(Margin::symmetric(6.0, 2.0))
         .show(ui, |ui| {
-            ui.label(
-                RichText::new(text)
-                    .font(FontId::new(11.0, FontFamily::Monospace))
-                    .color(text_col),
-            );
+            ui.label(RichText::new(text).font(font_mono(10.5)).color(text_col));
         });
 }
 
-/// Compact `ext` badge (`#18181B`, text `#71717A`, border `1px #222228`, 10.5px).
-fn ext_badge(ui: &mut egui::Ui) -> egui::Response {
-    Frame::none()
-        .fill(Color32::from_rgb(24, 24, 27)) // #18181B
-        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(34, 34, 40))) // #222228
-        .rounding(Rounding::same(5.0))
-        .inner_margin(Margin::symmetric(6.0, 2.0))
-        .show(ui, |ui| {
-            ui.label(
-                RichText::new("ext")
-                    .font(FontId::new(10.5, FontFamily::Monospace))
-                    .color(Color32::from_rgb(113, 113, 122)), // #71717A
-            );
-        })
-        .response
+fn accent_btn(ui: &mut egui::Ui, t: ThemeTokens, label: &str) -> egui::Response {
+    ui.add(
+        egui::Button::new(RichText::new(label).font(font_ui_semibold(11.5)).color(t.accent_fg))
+            .fill(t.accent)
+            .stroke(Stroke::NONE)
+            .rounding(Rounding::same(t.radius_control))
+            .min_size(Vec2::new(0.0, 28.0)),
+    )
+    .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// Primary footer action (`Открыть` / `Open` or `Установить` / `Install`).
-/// Fill `#1C1C22`, border `1px #2E2E36`, text `#FAFAFA` 12.5px Inter, rounding 7px, pad 12x5.
-/// Hover: fill `#27272E`, border `#3C3C46`.
-fn footer_primary_btn(ui: &mut egui::Ui, label: &str, enabled: bool) -> egui::Response {
-    let font = FontId::new(12.5, FontFamily::Proportional);
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_string(), font, Color32::PLACEHOLDER);
-    let desired = Vec2::new(galley.size().x + 24.0, (galley.size().y + 10.0).max(26.0));
-    let sense = if enabled { Sense::click() } else { Sense::hover() };
-    let (rect, resp) = ui.allocate_exact_size(desired, sense);
+fn secondary_btn(ui: &mut egui::Ui, t: ThemeTokens, label: &str) -> egui::Response {
+    ui.add(
+        egui::Button::new(RichText::new(label).font(font_ui(11.5)).color(t.text))
+            .fill(t.surface)
+            .stroke(Stroke::new(1.0_f32, t.border_strong))
+            .rounding(Rounding::same(t.radius_control))
+            .min_size(Vec2::new(0.0, 28.0)),
+    )
+    .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
 
-    if ui.is_rect_visible(rect) {
-        let hovered = enabled && resp.hovered();
-        let fill = if hovered {
-            Color32::from_rgb(39, 39, 46) // #27272E
-        } else {
-            Color32::from_rgb(28, 28, 34) // #1C1C22
-        };
-        let border = if hovered {
-            Color32::from_rgb(60, 60, 70) // #3C3C46
-        } else {
-            Color32::from_rgb(46, 46, 54) // #2E2E36
-        };
-        let txt_col = if enabled { TEXT_PRIMARY } else { TEXT_MUTED };
-
-        ui.painter()
-            .rect(rect, Rounding::same(7.0), fill, Stroke::new(1.0_f32, border));
-        let text_pos = Pos2::new(
-            rect.center().x - galley.size().x * 0.5,
-            rect.center().y - galley.size().y * 0.5,
-        );
-        ui.painter().galley(text_pos, galley, txt_col);
-    }
-
-    if enabled {
-        resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+fn seg_btn(ui: &mut egui::Ui, t: ThemeTokens, label: &str, active: bool) -> egui::Response {
+    let (fill, stroke, txt) = if active {
+        (t.accent, t.accent, t.accent_fg)
     } else {
-        resp
-    }
+        (t.surface, t.border, t.muted)
+    };
+    ui.add(
+        egui::Button::new(RichText::new(label).font(font_ui_semibold(11.0)).color(txt))
+            .fill(fill)
+            .stroke(Stroke::new(1.0_f32, stroke))
+            .rounding(Rounding::same(t.radius_control))
+            .min_size(Vec2::new(44.0, 24.0)),
+    )
+    .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// Refined `Авто` / `Auto` footer toggle pill without harsh white border.
-/// ON: `#1A1A20`, border `#32323C`, text `#E4E4E7`, 4px `#FAFAFA` dot on left.
-/// OFF: transparent, border `#222228`, text `#52525B`.
-/// Hover: border `#3C3C46`, text `#FAFAFA`.
-fn auto_toggle_btn(ui: &mut egui::Ui, label: &str, on: bool) -> egui::Response {
-    let font = FontId::new(11.5, FontFamily::Proportional);
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_string(), font, Color32::PLACEHOLDER);
-    let dot_space = if on { 10.0 } else { 0.0 };
-    let desired = Vec2::new(galley.size().x + 18.0 + dot_space, 26.0);
-    let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
+fn divider(ui: &mut egui::Ui, t: ThemeTokens) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+    ui.painter().rect_filled(rect, 0.0, t.border);
+}
 
+fn detail_kv_row(ui: &mut egui::Ui, t: ThemeTokens, key: &str, val: &str, val_col: Color32) {
+    divider(ui, t);
+    ui.horizontal(|ui| {
+        ui.set_min_height(32.0);
+        ui.label(RichText::new(key).font(font_ui(12.0)).color(t.muted));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.label(RichText::new(val).font(font_mono(11.5)).color(val_col));
+        });
+    });
+}
+
+fn toggle_setting_row(
+    ui: &mut egui::Ui,
+    t: ThemeTokens,
+    id_key: &str,
+    label: &str,
+    value: bool,
+) -> bool {
+    let mut toggled = false;
+    ui.horizontal(|ui| {
+        ui.set_min_height(36.0);
+        ui.label(RichText::new(label).font(font_ui(12.5)).color(t.text));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if flat_toggle(ui, t, egui::Id::new(id_key), value).clicked() {
+                toggled = true;
+            }
+        });
+    });
+    toggled
+}
+
+fn flat_toggle(ui: &mut egui::Ui, t: ThemeTokens, id: egui::Id, on: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(34.0, 18.0), Sense::click());
+    let how_on = ui.ctx().animate_bool_with_time(id, on, 0.14);
     if ui.is_rect_visible(rect) {
-        let hovered = resp.hovered();
-        let fill = if on {
-            Color32::from_rgb(26, 26, 32) // #1A1A20
-        } else if hovered {
-            Color32::from_rgb(24, 24, 28)
+        let radius = 9.0;
+        let off_track = if resp.hovered() {
+            t.border_strong
         } else {
-            Color32::TRANSPARENT
+            t.elevated
         };
-        let border = if hovered {
-            Color32::from_rgb(60, 60, 70) // #3C3C46
-        } else if on {
-            Color32::from_rgb(50, 50, 60) // #32323C
+        let track = lerp_color(off_track, t.accent, how_on);
+        let stroke = if on {
+            Stroke::NONE
         } else {
-            Color32::from_rgb(34, 34, 40) // #222228
+            Stroke::new(1.0_f32, t.border_strong)
         };
-        let txt_col = if hovered {
-            TEXT_PRIMARY // #FAFAFA
-        } else if on {
-            Color32::from_rgb(228, 228, 231) // #E4E4E7
-        } else {
-            Color32::from_rgb(82, 82, 91) // #52525B
-        };
-
         ui.painter()
-            .rect(rect, Rounding::same(6.0), fill, Stroke::new(1.0_f32, border));
+            .rect(rect, Rounding::same(radius), track, stroke);
 
-        let content_w = galley.size().x + dot_space;
-        let start_x = rect.center().x - content_w * 0.5;
-        let cy = rect.center().y;
-        if on {
-            ui.painter()
-                .circle_filled(Pos2::new(start_x + 2.0, cy), 2.0, TEXT_PRIMARY);
-        }
-        let text_pos = Pos2::new(start_x + dot_space, cy - galley.size().y * 0.5);
-        ui.painter().galley(text_pos, galley, txt_col);
-    }
-
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-}
-
-/// 26x26 square vector download/update button with optional 4px `#FAFAFA` update indicator dot.
-fn download_icon_btn(ui: &mut egui::Ui, show_update_dot: bool) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(26.0, 26.0), Sense::click());
-    if ui.is_rect_visible(rect) {
-        let hovered = resp.hovered();
-        if hovered {
-            ui.painter()
-                .rect_filled(rect, Rounding::same(6.0), Color32::from_rgb(28, 28, 34));
-        }
-        let col = if hovered {
-            TEXT_PRIMARY
-        } else if show_update_dot {
-            Color32::from_rgb(212, 212, 216)
-        } else {
-            Color32::from_rgb(113, 113, 122)
-        };
-        let c = rect.center();
-        let st = Stroke::new(1.4_f32, col);
-        // Clean vector download arrow + tray line
+        let pad = 2.5;
+        let cx = egui::lerp((rect.left() + radius)..=(rect.right() - radius), how_on);
+        let thumb = lerp_color(t.muted, t.accent_fg, how_on);
         ui.painter()
-            .line_segment([Pos2::new(c.x, c.y - 5.0), Pos2::new(c.x, c.y + 2.5)], st);
-        ui.painter().line_segment(
-            [Pos2::new(c.x - 3.2, c.y - 0.5), Pos2::new(c.x, c.y + 2.7)],
-            st,
-        );
-        ui.painter().line_segment(
-            [Pos2::new(c.x + 3.2, c.y - 0.5), Pos2::new(c.x, c.y + 2.7)],
-            st,
-        );
-        ui.painter().line_segment(
-            [Pos2::new(c.x - 4.5, c.y + 5.2), Pos2::new(c.x + 4.5, c.y + 5.2)],
-            st,
-        );
-
-        if show_update_dot {
-            ui.painter().circle_filled(
-                Pos2::new(rect.right() - 4.5, rect.top() + 4.5),
-                2.0,
-                TEXT_PRIMARY,
-            );
-        }
-    }
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
-}
-
-/// 26x26 square vector GitHub icon button (`#52525B`, hover `#FAFAFA` + `#1C1C22` fill).
-fn github_icon_btn(ui: &mut egui::Ui) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(26.0, 26.0), Sense::click());
-    if ui.is_rect_visible(rect) {
-        let hovered = resp.hovered();
-        if hovered {
-            ui.painter()
-                .rect_filled(rect, Rounding::same(6.0), Color32::from_rgb(28, 28, 34));
-        }
-        let col = if hovered {
-            TEXT_PRIMARY // #FAFAFA
-        } else {
-            Color32::from_rgb(82, 82, 91) // #52525B
-        };
-        let c = rect.center();
-        let st = Stroke::new(1.3_f32, col);
-        // Crisp geometric Octocat / Git-branch vector emblem
-        // Outer circle + two subtle cat ears + inner base silhouette
-        ui.painter().circle_stroke(Pos2::new(c.x, c.y + 0.3), 6.2, st);
-        // Left & right ears on top of inner head
-        let head_c = Pos2::new(c.x, c.y + 1.0);
-        ui.painter().circle_filled(head_c, 2.7, col);
-        ui.painter().line_segment(
-            [Pos2::new(c.x - 2.3, c.y - 0.8), Pos2::new(c.x - 2.8, c.y - 2.7)],
-            Stroke::new(1.4_f32, col),
-        );
-        ui.painter().line_segment(
-            [Pos2::new(c.x + 2.3, c.y - 0.8), Pos2::new(c.x + 2.8, c.y - 2.7)],
-            Stroke::new(1.4_f32, col),
-        );
-        // Shoulders into bottom rim
-        ui.painter().line_segment(
-            [Pos2::new(c.x - 2.2, c.y + 5.6), Pos2::new(c.x - 1.4, c.y + 3.2)],
-            Stroke::new(1.6_f32, col),
-        );
-        ui.painter().line_segment(
-            [Pos2::new(c.x + 2.2, c.y + 5.6), Pos2::new(c.x + 1.4, c.y + 3.2)],
-            Stroke::new(1.6_f32, col),
-        );
+            .circle_filled(Pos2::new(cx, rect.center().y), radius - pad, thumb);
     }
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
@@ -1970,88 +2377,4 @@ fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     let t = t.clamp(0.0, 1.0);
     let mix = |x: u8, y: u8| -> u8 { (x as f32 + (y as f32 - x as f32) * t).round() as u8 };
     Color32::from_rgb(mix(a.r(), b.r()), mix(a.g(), b.g()), mix(a.b(), b.b()))
-}
-
-fn pill_tab(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
-    let (fill, text_col, stroke_col) = if active {
-        (TEXT_PRIMARY, BG_CANVAS, TEXT_PRIMARY)
-    } else {
-        (BG_SURFACE, TEXT_SECONDARY, BORDER_SUBTLE)
-    };
-    let btn = egui::Button::new(
-        RichText::new(label)
-            .font(FontId::new(12.0, FontFamily::Proportional))
-            .color(text_col),
-    )
-    .fill(fill)
-    .stroke(Stroke::new(1.0_f32, stroke_col))
-    .rounding(Rounding::same(7.0))
-    .min_size(Vec2::new(0.0, 26.0));
-    ui.add(btn)
-}
-
-fn primary_pill_btn(ui: &mut egui::Ui, label: &str, height: f32) -> egui::Response {
-    let btn = egui::Button::new(
-        RichText::new(label)
-            .font(FontId::new(11.5, FontFamily::Proportional))
-            .strong()
-            .color(BG_CANVAS),
-    )
-    .fill(TEXT_PRIMARY)
-    .stroke(Stroke::new(1.0_f32, TEXT_PRIMARY))
-    .rounding(Rounding::same(6.0))
-    .min_size(Vec2::new(0.0, height));
-    ui.add(btn)
-}
-
-fn small_btn(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
-    let (fill, text_col, stroke_col) = if active {
-        (BG_HOVER, TEXT_PRIMARY, TEXT_PRIMARY)
-    } else {
-        (BG_SURFACE, TEXT_SECONDARY, BORDER_SUBTLE)
-    };
-    let btn = egui::Button::new(
-        RichText::new(label)
-            .font(FontId::new(10.5, FontFamily::Monospace))
-            .color(text_col),
-    )
-    .fill(fill)
-    .stroke(Stroke::new(1.0_f32, stroke_col))
-    .rounding(Rounding::same(6.0))
-    .min_size(Vec2::new(0.0, 22.0));
-    ui.add(btn)
-}
-
-fn icon_btn(ui: &mut egui::Ui, symbol: &str, active: bool) -> egui::Response {
-    let btn = egui::Button::new(
-        RichText::new(symbol)
-            .font(FontId::new(12.5, FontFamily::Monospace))
-            .color(if active { TEXT_PRIMARY } else { TEXT_SECONDARY }),
-    )
-    .fill(BG_SURFACE)
-    .stroke(Stroke::new(1.0_f32, BORDER_SUBTLE))
-    .rounding(Rounding::same(6.0))
-    .min_size(Vec2::new(26.0, 24.0));
-    ui.add(btn)
-}
-
-fn setting_ios_row(
-    ui: &mut egui::Ui,
-    id_key: &str,
-    label: &str,
-    value: bool,
-    on_toggle: impl FnOnce(bool),
-) {
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(label)
-                .font(FontId::new(12.5, FontFamily::Proportional))
-                .color(TEXT_PRIMARY),
-        );
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ios_toggle(ui, egui::Id::new(id_key), value, true).clicked() {
-                on_toggle(!value);
-            }
-        });
-    });
 }

@@ -10,12 +10,14 @@ mod win_api;
 use std::sync::Arc;
 
 use eframe::egui;
-use ui::MonohubApp;
+use ui::{MonohubApp, POPOVER_HEIGHT, POPOVER_WIDTH};
 use win_api::SingleInstanceGuard;
 
 fn main() -> eframe::Result<()> {
     mono_core::updater::cleanup_old_update_files();
+    let _ = win_api::reconcile_self_autostart_and_old_hub();
 
+    // Keep exact legacy mutex/event names for zero-migration compatibility.
     let guard = match SingleInstanceGuard::acquire(
         "Local\\monohub_single_instance_mutex",
         "Local\\monohub_show_event",
@@ -34,10 +36,12 @@ fn main() -> eframe::Result<()> {
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("monohub")
+            .with_title("mono.")
             .with_icon(app_icon)
-            .with_inner_size([880.0, 620.0])
-            .with_min_inner_size([720.0, 500.0])
+            .with_inner_size([POPOVER_WIDTH, POPOVER_HEIGHT])
+            .with_min_inner_size([POPOVER_WIDTH, POPOVER_HEIGHT])
+            .with_max_inner_size([POPOVER_WIDTH, POPOVER_HEIGHT])
+            .with_resizable(false)
             .with_decorations(false)
             .with_transparent(false)
             .with_visible(false),
@@ -45,7 +49,7 @@ fn main() -> eframe::Result<()> {
     };
 
     eframe::run_native(
-        "monohub",
+        "mono.",
         options,
         Box::new(move |cc| Ok(Box::new(MonohubApp::new(cc, guard, start_minimized)))),
     )

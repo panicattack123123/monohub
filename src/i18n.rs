@@ -1,15 +1,10 @@
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum Lang {
+    #[default]
     Ru,
     En,
-}
-
-impl Default for Lang {
-    fn default() -> Self {
-        Lang::Ru
-    }
 }
 
 impl Lang {
@@ -20,6 +15,7 @@ impl Lang {
         }
     }
 
+    #[allow(dead_code)]
     pub fn toggle(self) -> Self {
         match self {
             Lang::Ru => Lang::En,
@@ -27,6 +23,7 @@ impl Lang {
         }
     }
 
+    #[allow(dead_code)]
     pub fn code(self) -> &'static str {
         match self {
             Lang::Ru => "RU",

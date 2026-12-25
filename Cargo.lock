@@ -1528,10 +1528,11 @@ dependencies = [
 
 [[package]]
 name = "mono-core"
-version = "0.2.0"
-source = "git+https://github.com/panicattack123123/mono-core.git#61f4e4d1b6251a5d0a2e20330d7362c675bb8002"
+version = "0.3.0"
+source = "git+https://github.com/panicattack123123/mono-core.git#5e8d7ae8b38e5f26318a44c7c25f498dd469f013"
 dependencies = [
  "egui",
+ "serde",
  "serde_json",
  "sha2",
  "windows-sys 0.59.0",
@@ -1539,7 +1540,7 @@ dependencies = [
 
 [[package]]
 name = "monohub"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "eframe",
  "egui",

@@ -1,8 +1,8 @@
 [package]
 name = "monohub"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
-description = "Unified Monochrome Glass launcher, updater, and suite manager for the mono Windows 11 utility suite"
+description = "mono. — Unified Neutral Studio tray popover launcher and updater for the mono Windows 11 utility suite"
 license = "MIT"
 
 [dependencies]
