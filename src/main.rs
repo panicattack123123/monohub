@@ -15,6 +15,7 @@ use win_api::SingleInstanceGuard;
 
 fn main() -> eframe::Result<()> {
     mono_core::updater::cleanup_old_update_files();
+    mono_core::win::enable_per_monitor_dpi();
     let _ = win_api::reconcile_self_autostart_and_old_hub();
 
     // Keep exact legacy mutex/event names for zero-migration compatibility.
@@ -44,6 +45,8 @@ fn main() -> eframe::Result<()> {
             .with_resizable(false)
             .with_decorations(false)
             .with_transparent(false)
+            .with_taskbar(false)
+            .with_active(!start_minimized)
             .with_visible(false),
         ..Default::default()
     };

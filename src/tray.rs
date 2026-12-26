@@ -48,7 +48,7 @@ impl AppTray {
         let _ = menu.append(&PredefinedMenuItem::separator());
         let _ = menu.append(&item_quit);
 
-        // At 100% DPI (96), use the dedicated pixel-snapped 16x16 tray glyph with zero outer frame.
+        // At 100% DPI (96), use the dedicated 16x16 Dark Tile `m.` tray icon.
         // At higher DPI scaling (125%+), use the crisp 32x32 module icon.
         let icon = if get_system_dpi() <= 96 {
             let rgba = include_bytes!("../assets/icon_16.rgba").to_vec();

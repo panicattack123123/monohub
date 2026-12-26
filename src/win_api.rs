@@ -28,10 +28,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 pub use mono_core::win::{
-    apply_dwm_style_for_theme, get_system_dpi, hide_hwnd, is_autostart_enabled,
-    park_hwnd_offscreen, position_popover_bottom_right, prepare_foreground_focus,
-    request_graceful_shutdown_pid, set_autostart, set_hwnd_topmost, set_toolwindow_style, to_wide,
-    wait_for_pid_exit, wake_hidden_hwnd, ShutdownResult, SingleInstanceGuard,
+    apply_dwm_style_for_theme, get_foreground_hwnd, get_system_dpi, hide_hwnd,
+    hide_window_and_restore_focus, is_autostart_enabled, park_hwnd_offscreen,
+    prepare_foreground_focus, request_graceful_shutdown_pid, set_autostart, set_hwnd_topmost,
+    set_toolwindow_style, show_window_fullscreen_aware, to_wide, wait_for_pid_exit,
+    wake_hidden_hwnd, MonitorTarget, RevealOptions, ShutdownResult, SingleInstanceGuard,
+    WindowAnchor,
 };
 
 use crate::catalog::{HubConfig, SuiteAppSpec, SUITE_APPS};

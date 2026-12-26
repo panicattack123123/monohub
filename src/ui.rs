@@ -31,12 +31,13 @@ use crate::github::{
 use crate::i18n::Lang;
 use crate::tray::{AppTray, TrayAction};
 use crate::win_api::{
-    apply_dwm_style_for_theme, discover_app_exe, find_extra_app_copies, hide_hwnd,
-    inspect_app_autostart, is_autostart_enabled, launch_app_with_opts, open_folder_in_explorer,
-    park_hwnd_offscreen, position_popover_bottom_right, prepare_foreground_focus,
+    apply_dwm_style_for_theme, discover_app_exe, find_extra_app_copies, get_foreground_hwnd,
+    hide_hwnd, hide_window_and_restore_focus, inspect_app_autostart, is_autostart_enabled,
+    launch_app_with_opts, open_folder_in_explorer, park_hwnd_offscreen, prepare_foreground_focus,
     scan_running_suite_processes, scan_task_scheduler_paths, set_app_autostart, set_autostart,
-    set_hwnd_topmost, set_toolwindow_style, stop_app_gracefully, wake_hidden_hwnd,
-    ChildTraySuppressor, RunningProcess, SingleInstanceGuard,
+    set_hwnd_topmost, set_toolwindow_style, show_window_fullscreen_aware, stop_app_gracefully,
+    wake_hidden_hwnd, ChildTraySuppressor, MonitorTarget, RevealOptions, RunningProcess,
+    SingleInstanceGuard, WindowAnchor,
 };
 
 pub const POPOVER_WIDTH: f32 = 368.0;
@@ -108,13 +109,15 @@ pub struct MonohubApp {
     instance_guard: Option<Arc<SingleInstanceGuard>>,
     tray_suppressor: Option<ChildTraySuppressor>,
     start_minimized: bool,
-    initialized_first_frame: bool,
+    startup_stage: u8,
     pinned: bool,
     dialog_open: bool,
     confirm_delete: Option<&'static str>,
     last_blur: Option<Instant>,
     shown_at: Option<Instant>,
     pending_focus_frames: u8,
+    prev_fg_hwnd: isize,
+    ever_had_focus: bool,
     force_quit: bool,
     self_autostart: bool,
     tray: Option<AppTray>,
@@ -128,6 +131,7 @@ pub struct MonohubApp {
     // Self-updater & toast
     updater: UpdaterHandle,
     toast: Option<(String, Instant)>,
+    brand_icon: egui::TextureHandle,
 }
 
 impl MonohubApp {
@@ -167,22 +171,20 @@ impl MonohubApp {
         };
         let guard_arc = Arc::new(guard);
 
-        // Single-instance wake listener
+        // Single-instance wake listener (0 wakeups/sec in idle via INFINITE wait)
         {
             let g = guard_arc.clone();
             let stop = stop_flag.clone();
             let req = show_requested.clone();
             let ctx = cc.egui_ctx.clone();
             std::thread::spawn(move || {
-                while !stop.load(Ordering::Relaxed) {
-                    if g.wait_show_requested(350) {
-                        if stop.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        req.store(true, Ordering::Relaxed);
-                        wake_hidden_hwnd(hwnd);
-                        ctx.request_repaint();
+                while g.wait_show_until_stopped() {
+                    if stop.load(Ordering::Relaxed) {
+                        break;
                     }
+                    req.store(true, Ordering::Relaxed);
+                    wake_hidden_hwnd(hwnd);
+                    ctx.request_repaint();
                 }
             });
         }
@@ -228,6 +230,16 @@ impl MonohubApp {
 
         let self_autostart = is_autostart_enabled(SELF_AUTOSTART_KEY);
 
+        let brand_image = egui::ColorImage::from_rgba_unmultiplied(
+            [64, 64],
+            include_bytes!("../assets/icon_64.rgba"),
+        );
+        let brand_icon = cc.egui_ctx.load_texture(
+            "mono_brand_mark",
+            brand_image,
+            egui::TextureOptions::LINEAR,
+        );
+
         let mut app = Self {
             cfg,
             theme,
@@ -244,13 +256,15 @@ impl MonohubApp {
             instance_guard: Some(guard_arc),
             tray_suppressor,
             start_minimized,
-            initialized_first_frame: false,
+            startup_stage: 0,
             pinned: false,
             dialog_open: false,
             confirm_delete: None,
             last_blur: None,
             shown_at: None,
             pending_focus_frames: 0,
+            prev_fg_hwnd: 0,
+            ever_had_focus: false,
             force_quit: false,
             self_autostart,
             tray,
@@ -260,6 +274,7 @@ impl MonohubApp {
             proc_scan_busy: Arc::new(AtomicBool::new(false)),
             updater,
             toast: None,
+            brand_icon,
         };
 
         let snap = scan_running_suite_processes();
@@ -296,22 +311,27 @@ impl MonohubApp {
     fn show_popover(&mut self, ctx: &egui::Context) {
         self.theme.sync_now(ctx, self.hwnd);
         let t = self.theme.tokens;
-        set_toolwindow_style(self.hwnd);
-        position_popover_bottom_right(
+        let out = show_window_fullscreen_aware(
             self.hwnd,
-            POPOVER_WIDTH,
-            POPOVER_HEIGHT,
-            ctx.pixels_per_point(),
-            10.0,
+            RevealOptions {
+                width_logical: POPOVER_WIDTH,
+                height_logical: POPOVER_HEIGHT,
+                anchor: WindowAnchor::BottomRight {
+                    margin_logical: 10.0,
+                },
+                monitor: MonitorTarget::Cursor,
+                always_topmost: true,
+                toolwindow: true,
+            },
         );
+        if out.prev_fg_hwnd != 0 {
+            self.prev_fg_hwnd = out.prev_fg_hwnd;
+        }
+        self.ever_had_focus = out.focused;
         apply_dwm_style_for_theme(self.hwnd, t.is_dark, t.border_colorref());
-        set_hwnd_topmost(self.hwnd, true);
-        prepare_foreground_focus(self.hwnd);
-        ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-        ctx.send_viewport_cmd(ViewportCommand::Focus);
         self.visible.store(true, Ordering::Relaxed);
         self.shown_at = Some(Instant::now());
-        self.pending_focus_frames = 2;
+        self.pending_focus_frames = if out.over_exclusive_d3d { 0 } else { 2 };
         self.trigger_process_scan(ctx);
         ctx.request_repaint();
     }
@@ -322,10 +342,16 @@ impl MonohubApp {
         }
         self.visible.store(false, Ordering::Relaxed);
         self.pending_focus_frames = 0;
+        self.ever_had_focus = false;
         self.confirm_delete = None;
-        set_hwnd_topmost(self.hwnd, false);
-        ctx.send_viewport_cmd(ViewportCommand::Visible(false));
-        hide_hwnd(self.hwnd);
+        let prev = if from_blur {
+            self.prev_fg_hwnd = 0;
+            0
+        } else {
+            std::mem::take(&mut self.prev_fg_hwnd)
+        };
+        hide_window_and_restore_focus(self.hwnd, prev, true);
+        let _ = ctx;
     }
 
     fn apply_process_snapshot(&mut self, snap: HashMap<String, RunningProcess>) {
@@ -943,8 +969,8 @@ impl MonohubApp {
                     ui.spacing_mut().item_spacing.x = 6.0;
 
                     if self.view == View::List {
-                        // Brand mark + `mono.`
-                        draw_brand_mark(ui, t);
+                        // Brand mark (B3 Dark Tile m.) + `mono.`
+                        ui.image((self.brand_icon.id(), Vec2::splat(18.0)));
                         ui.label(
                             RichText::new("mono.")
                                 .font(font_mono_medium(14.0))
@@ -2018,11 +2044,18 @@ impl eframe::App for MonohubApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // First-frame zero-flash initialization
-        if !self.initialized_first_frame {
-            self.initialized_first_frame = true;
+        // Two-stage zero-flash / zero-focus-steal startup:
+        // Frame 0 renders once offscreen (with active=false when --minimized); Frame 1 hides or shows cleanly.
+        if self.startup_stage == 0 {
+            self.startup_stage = 1;
+            ctx.request_repaint();
             if self.start_minimized {
-                self.hide_popover(ctx, false);
+                return;
+            }
+        } else if self.startup_stage == 1 {
+            self.startup_stage = 2;
+            if self.start_minimized {
+                hide_hwnd(self.hwnd);
                 return;
             } else {
                 self.show_popover(ctx);
@@ -2054,22 +2087,33 @@ impl eframe::App for MonohubApp {
         self.theme.poll(ctx, self.hwnd);
         let t = self.theme.tokens;
 
-        // Reinforce foreground focus right after `Visible(true)` takes effect in winit
+        // Reinforce foreground focus right after reveal and re-assert HWND_TOPMOST above fullscreen
+        let is_fg = get_foreground_hwnd() == self.hwnd;
+        if is_fg {
+            self.ever_had_focus = true;
+        }
         if self.pending_focus_frames > 0 {
             self.pending_focus_frames -= 1;
-            if !ctx.input(|i| i.viewport().focused).unwrap_or(false) {
+            if !is_fg {
                 prepare_foreground_focus(self.hwnd);
-                ctx.send_viewport_cmd(ViewportCommand::Focus);
+                set_hwnd_topmost(self.hwnd, true);
+                if get_foreground_hwnd() == self.hwnd {
+                    self.ever_had_focus = true;
+                }
             }
         }
 
-        // Auto-hide on focus loss (unless pinned / modal / confirm / dialog active)
-        let focused = ctx.input(|i| i.viewport().focused).unwrap_or(true);
+        // Auto-hide on focus loss (only after popover actually acquired focus — prevents 240ms UIPI blur-suicide
+        // when opened over an elevated fullscreen window).
+        let focused = is_fg || ctx.input(|i| i.viewport().focused).unwrap_or(false);
+        if focused {
+            self.ever_had_focus = true;
+        }
         let past_grace = self
             .shown_at
             .map(|s| s.elapsed() >= Duration::from_millis(SHOW_FOCUS_GRACE_MS))
             .unwrap_or(true);
-        if !focused && past_grace && !self.suppress_autohide() {
+        if self.ever_had_focus && !focused && past_grace && !self.suppress_autohide() {
             self.hide_popover(ctx, true);
             return;
         }
@@ -2163,15 +2207,6 @@ enum HeaderIcon {
     Hotkeys,
     Settings,
     Pin,
-}
-
-fn draw_brand_mark(ui: &mut egui::Ui, t: ThemeTokens) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
-    let p = ui.painter();
-    let sq = Rect::from_min_size(Pos2::new(rect.left() + 1.5, rect.top() + 1.5), Vec2::splat(8.5));
-    p.rect_stroke(sq, Rounding::same(2.0), Stroke::new(1.3_f32, t.muted));
-    let dot = Rect::from_min_size(Pos2::new(rect.left() + 10.5, rect.top() + 10.5), Vec2::splat(4.0));
-    p.rect_filled(dot, Rounding::same(1.0), t.text);
 }
 
 fn header_icon_btn(
