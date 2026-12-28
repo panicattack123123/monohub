@@ -3,14 +3,14 @@ use std::fs::File;
 use std::io::Read;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::ptr::{null, null_mut};
+use std::ptr::null_mut;
 
 use mono_core::replace::{
     enqueue_pending_delete, is_same_path, normalize_windows_path, rewrite_command_exe_path,
     safe_delete_exe_with_retries, split_command_exe_and_args, DeleteOutcome,
 };
 use windows_sys::Win32::Foundation::{
-    CloseHandle, BOOL, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM,
+    CloseHandle, BOOL, HWND, INVALID_HANDLE_VALUE, LPARAM,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
@@ -21,7 +21,7 @@ use windows_sys::Win32::System::Registry::{
     HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_SZ,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateMutexW, OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+    OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetWindowThreadProcessId, PostMessageW, WM_CLOSE,
@@ -32,49 +32,14 @@ pub use mono_core::win::{
     hide_window_and_restore_focus, is_autostart_enabled, park_hwnd_offscreen,
     prepare_foreground_focus, request_graceful_shutdown_pid, set_autostart, set_hwnd_topmost,
     set_toolwindow_style, show_window_fullscreen_aware, to_wide, wait_for_pid_exit,
-    wake_hidden_hwnd, MonitorTarget, RevealOptions, ShutdownResult, SingleInstanceGuard,
-    WindowAnchor,
+    wake_hidden_hwnd, ChildTraySuppressor, MonitorTarget, RevealOptions, ShutdownResult,
+    SingleInstanceGuard, WindowAnchor,
 };
 
 use crate::catalog::{HubConfig, SuiteAppSpec, SUITE_APPS};
 
 const RUN_REG_PATH: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-pub const HIDE_CHILD_TRAYS_MUTEX: &str = "Local\\monohub_hide_child_trays";
-
-/// Kernel-managed mutex held while `monohub` wants child `mono` utilities to hide
-/// their individual system tray icons. Automatically released by Windows if `monohub`
-/// exits or terminates, so child icons always come back safely.
-pub struct ChildTraySuppressor {
-    handle: HANDLE,
-}
-
-unsafe impl Send for ChildTraySuppressor {}
-unsafe impl Sync for ChildTraySuppressor {}
-
-impl ChildTraySuppressor {
-    pub fn acquire() -> Option<Self> {
-        unsafe {
-            let name = to_wide(HIDE_CHILD_TRAYS_MUTEX);
-            let h = CreateMutexW(null(), 0, name.as_ptr());
-            if h.is_null() {
-                None
-            } else {
-                Some(Self { handle: h })
-            }
-        }
-    }
-}
-
-impl Drop for ChildTraySuppressor {
-    fn drop(&mut self) {
-        unsafe {
-            if !self.handle.is_null() {
-                let _ = CloseHandle(self.handle);
-            }
-        }
-    }
-}
 
 #[derive(Debug, Clone, Default)]
 pub struct RunningProcess {
@@ -295,6 +260,13 @@ pub fn update_app_autostart_if_needed(
     old_path: Option<&Path>,
     new_path: &Path,
 ) -> Result<bool, String> {
+    // If a Windows Scheduled Task already owns autostart (e.g. MonovpnAutostart for elevated TUN),
+    // clean any duplicate HKCU\...\Run entries instead of keeping two startup triggers.
+    if !spec.task_names.is_empty() && query_task_scheduler_exe(spec.task_names).is_some() {
+        let _ = clear_run_registry_aliases(spec.autostart_keys);
+        return Ok(false);
+    }
+
     let mut existing_raw: Option<String> = None;
     for &key in spec.autostart_keys {
         if let Some(val) = read_run_registry_value(key) {
@@ -373,12 +345,49 @@ pub fn reconcile_self_autostart_and_old_hub() -> Option<PathBuf> {
     }
 }
 
-/// Sets or removes `HKCU\...\Run` entry for a suite utility, cleaning any legacy alias keys.
+fn clear_run_registry_aliases(keys_to_clean: &[&str]) -> Result<(), String> {
+    unsafe {
+        let subkey = to_wide(RUN_REG_PATH);
+        let mut hkey = null_mut();
+        let rc = RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_WRITE, &mut hkey);
+        if rc != 0 {
+            return Err(format!("RegOpenKeyExW failed: {}", rc));
+        }
+        for &alias in keys_to_clean {
+            let alias_w = to_wide(alias);
+            let _ = RegDeleteValueW(hkey, alias_w.as_ptr());
+        }
+        RegCloseKey(hkey);
+        Ok(())
+    }
+}
+
+/// Sets or removes `HKCU\...\Run` entry for a suite utility, cleaning any legacy alias keys
+/// and avoiding duplicates when a Task Scheduler autostart entry (e.g. `MonovpnAutostart`) exists.
 pub fn set_app_autostart(
     spec: &SuiteAppSpec,
     exe_path: &Path,
     enable: bool,
 ) -> Result<(), String> {
+    let has_task = !spec.task_names.is_empty() && query_task_scheduler_exe(spec.task_names).is_some();
+    if has_task {
+        // Always clean duplicate HKCU\Run aliases when Scheduled Task exists.
+        let _ = clear_run_registry_aliases(spec.autostart_keys);
+        if enable {
+            return Ok(());
+        }
+        for &tn in spec.task_names {
+            let _ = std::process::Command::new("schtasks.exe")
+                .args(["/Delete", "/F", "/TN", tn])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+        }
+        if query_task_scheduler_exe(spec.task_names).is_some() {
+            return Err("Задача Планировщика требует прав администратора — отключи автозапуск внутри mono.vpn".to_string());
+        }
+        return Ok(());
+    }
+
     unsafe {
         let subkey = to_wide(RUN_REG_PATH);
         let mut hkey = null_mut();
