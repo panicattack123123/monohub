@@ -594,7 +594,7 @@ pub fn install_or_replace_app(
 
     // Track whether the target copy (old_path or managed_exe) was running
     let mut was_running = false;
-    let allow_wm_close = spec.id == "monopress";
+    let allow_wm_close = matches!(spec.id, "monopress" | "monodrop");
 
     let mut warnings = finalize_staged_replacement(
         &staged_tmp,
@@ -886,6 +886,24 @@ mod tests {
         assert!(validate_pe_header(b"<!DOCTYPE", 8_000_000).is_err());
         assert!(validate_pe_header(b"MZ\x90\x00", 1024).is_err());
         assert!(validate_pe_header(b"MZ\x90\x00", 6_500_000).is_ok());
+    }
+
+    #[test]
+    fn catalog_includes_monodrop_and_parses_release() {
+        let spec = SUITE_APPS.iter().find(|a| a.id == "monodrop").unwrap();
+        let json = r#"{
+            "tag_name": "v0.1.0",
+            "html_url": "https://github.com/panicattack123123/monodrop/releases/tag/v0.1.0",
+            "assets": [
+                {"name": "monodrop.exe", "size": 5976883, "browser_download_url": "https://example.com/monodrop.exe"}
+            ]
+        }"#;
+        let rel = parse_release_json(json, spec).unwrap();
+        assert_eq!(rel.tag_name, "v0.1.0");
+        assert_eq!(
+            rel.exe_download_url.as_deref(),
+            Some("https://example.com/monodrop.exe")
+        );
     }
 
     #[test]

@@ -170,6 +170,21 @@ pub const SUITE_APPS: &[SuiteAppSpec] = &[
         desc_ru: "Сжатие видео под лимиты Discord/Telegram (NVENC/CPU)",
         desc_en: "GPU/CPU video compressor for Discord & Telegram limits",
     },
+    SuiteAppSpec {
+        id: "monodrop",
+        short_name: ".drop",
+        full_name: "mono.drop",
+        name: "monodrop",
+        repo: "monodrop",
+        exe_name: "monodrop.exe",
+        autostart_keys: &["Monodrop", "monodrop"],
+        task_names: &["MonodropAutostart"],
+        hotkey_badge: "LAN",
+        short_ru: "Локальный обмен телефон ↔ ПК",
+        short_en: "Local LAN phone ↔ PC drop",
+        desc_ru: "Локальный обмен фото, файлами, ссылками и буфером по Wi-Fi",
+        desc_en: "Local Wi-Fi drop feed for photos, files, links & clipboard",
+    },
 ];
 
 pub const SUITE_HOTKEYS: &[HotkeyEntry] = &[

@@ -899,7 +899,11 @@ pub fn stop_app_gracefully(spec: &SuiteAppSpec) -> Result<bool, String> {
     if info.pids.is_empty() {
         return Ok(false);
     }
-    stop_pids_gracefully(&info.pids, spec.id == "monopress", 3000)
+    stop_pids_gracefully(
+        &info.pids,
+        matches!(spec.id, "monopress" | "monodrop"),
+        3000,
+    )
 }
 
 pub fn open_folder_in_explorer(dir: &Path) {

@@ -41,7 +41,7 @@ use crate::win_api::{
 };
 
 pub const POPOVER_WIDTH: f32 = 368.0;
-pub const POPOVER_HEIGHT: f32 = 480.0;
+pub const POPOVER_HEIGHT: f32 = 533.0;
 
 const SELF_AUTOSTART_KEY: &str = "Monohub";
 const TRAY_BLUR_DEBOUNCE_MS: u64 = 180;
