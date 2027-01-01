@@ -216,29 +216,45 @@ impl InstallError {
     }
 }
 
-/// Parses semver tags including optional letter suffix (e.g. `v0.4.0c` -> `(0, 4, 0, "c")`).
-pub fn parse_version(tag: &str) -> (u32, u32, u32, String) {
-    let clean = tag.trim().trim_start_matches(['v', 'V']);
-    let main = clean.split('-').next().unwrap_or(clean);
-    let parts: Vec<&str> = main.split('.').collect();
-
-    let major = parts.first().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
-    let minor = parts.get(1).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
-
-    let (patch, suffix) = if let Some(p_raw) = parts.get(2) {
-        let num_len = p_raw.bytes().take_while(|b| b.is_ascii_digit()).count();
-        let num = p_raw[..num_len].parse::<u32>().unwrap_or(0);
-        let suf = p_raw[num_len..].to_lowercase();
-        (num, suf)
-    } else {
-        (0, String::new())
-    };
-
-    (major, minor, patch, suffix)
+// Delegate the base and custom suffix ordering to mono-core. The existing
+// Cargo.lock points to the older core; until the fixed core is published and
+// the lockfile is updated, the fallback handles prerelease ties there too.
+pub fn compare_versions(a: &str, b: &str) -> Ordering {
+    mono_core::updater::compare_semver(version_without_build(a), version_without_build(b))
+        .then_with(|| compare_prerelease(prerelease_part(a), prerelease_part(b)))
 }
 
-pub fn compare_versions(a: &str, b: &str) -> Ordering {
-    parse_version(a).cmp(&parse_version(b))
+
+fn compare_prerelease(a: Option<&str>, b: Option<&str>) -> Ordering {
+    match (a, b) {
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) => Ordering::Greater,
+        (Some(_), None) => Ordering::Less,
+        (Some(a), Some(b)) => {
+            for (a, b) in a.split('.').zip(b.split('.')) {
+                let numeric = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
+                let ord = match (numeric(a), numeric(b)) {
+                    (true, true) => {
+                        let a = a.trim_start_matches('0');
+                        let b = b.trim_start_matches('0');
+                        a.len().cmp(&b.len()).then_with(|| a.cmp(b))
+                    }
+                    (true, false) => Ordering::Less,
+                    (false, true) => Ordering::Greater,
+                    (false, false) => a.cmp(b),
+                };
+                if ord != Ordering::Equal { return ord; }
+            }
+            a.split('.').count().cmp(&b.split('.').count())
+        }
+    }
+}
+
+fn version_without_build(tag: &str) -> &str {
+    tag.trim().split('+').next().unwrap_or("")
+}
+fn prerelease_part(tag: &str) -> Option<&str> {
+    version_without_build(tag).split_once('-').map(|(_, suffix)| suffix)
 }
 
 pub fn is_newer_version(latest: &str, installed: &str) -> bool {
@@ -857,6 +873,11 @@ mod tests {
         assert!(is_newer_version("v0.4.1", "v0.4.0c"));
         assert!(!is_newer_version("v0.3.0", "v0.3.0"));
         assert!(!is_newer_version("v0.2.9", "v0.3.0"));
+        assert!(is_newer_version("1.0.0", "1.0.0-rc.1"));
+        assert!(!is_newer_version("1.0.0-rc.1", "1.0.0"));
+        assert!(is_newer_version("1.0.0-rc.10", "1.0.0-rc.2"));
+        assert!(is_newer_version("1.0.0-alpha.beta", "1.0.0-alpha.1"));
+        assert_eq!(compare_versions("1.0.0+build.2", "1.0.0+build.1"), Ordering::Equal);
     }
 
     #[test]
